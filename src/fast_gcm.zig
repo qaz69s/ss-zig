@@ -1,4 +1,6 @@
-//! anytls-zig patch: AES-GCM for AArch64 with the Crypto Extensions.
+//! AES-GCM fast path for AArch64 (Crypto Extensions) and x86_64 (AES-NI + PCLMULQDQ).
+//! Originally the anytls-zig AArch64 patch; ss-zig adds the x86_64 port (same
+//! one-pass structure: 8-block CTR interleaved with 8-block aggregated GHASH).
 //!
 //! Drop-in replacement for `std.crypto.aead.aes_gcm.Aes{128,256}Gcm`
 //! (same `encrypt`/`decrypt` signature, bit-identical output).
@@ -24,25 +26,54 @@ const crypto = std.crypto;
 
 /// The fast code can be compiled for this target (the instructions are
 /// enabled per asm block with `.arch_extension`).
-const compiled = builtin.cpu.arch == .aarch64 and builtin.zig_backend == .stage2_llvm;
+const is_arm = builtin.cpu.arch == .aarch64;
+const is_x86 = builtin.cpu.arch == .x86_64;
+const compiled = (is_arm or is_x86) and builtin.zig_backend == .stage2_llvm;
 
 /// Known at compile time to be usable.
-const static_ok = compiled and builtin.cpu.has(.aarch64, .aes);
+const static_ok = compiled and (if (is_arm)
+    builtin.cpu.has(.aarch64, .aes)
+else
+    builtin.cpu.has(.x86, .aes) and builtin.cpu.has(.x86, .pclmul));
 
 var runtime_state: std.atomic.Value(u8) = .init(0); // 0 unknown, 1 no, 2 yes
 
 /// True when the fast AES-GCM path runs on this CPU.
 pub fn available() bool {
     if (static_ok) return true;
-    if (!compiled or builtin.os.tag != .linux) return false;
+    if (!compiled) return false;
+    if (is_arm and builtin.os.tag != .linux) return false;
     const st = runtime_state.load(.monotonic);
     if (st != 0) return st == 2;
-    const hwcap = std.os.linux.getauxval(std.elf.AT.HWCAP);
-    const hwcap_aes = 1 << 3;
-    const hwcap_pmull = 1 << 4;
-    const ok = hwcap & hwcap_aes != 0 and hwcap & hwcap_pmull != 0;
+    const ok = if (is_arm) blk: {
+        const hwcap = std.os.linux.getauxval(std.elf.AT.HWCAP);
+        const hwcap_aes = 1 << 3;
+        const hwcap_pmull = 1 << 4;
+        break :blk hwcap & hwcap_aes != 0 and hwcap & hwcap_pmull != 0;
+    } else blk: {
+        // CPUID.1:ECX bit 25 = AES, bit 1 = PCLMULQDQ, bit 27 = OSXSAVE (unused: SSE only).
+        const ecx = cpuid1Ecx();
+        break :blk (ecx >> 25) & 1 != 0 and (ecx >> 1) & 1 != 0;
+    };
     runtime_state.store(if (ok) 2 else 1, .monotonic);
     return ok;
+}
+
+fn cpuid1Ecx() u32 {
+    if (!is_x86) return 0;
+    var eax: u32 = 1;
+    var ebx: u32 = undefined;
+    var ecx: u32 = 0;
+    var edx: u32 = undefined;
+    asm volatile ("cpuid"
+        : [_] "={eax}" (eax),
+          [_] "={ebx}" (ebx),
+          [_] "={ecx}" (ecx),
+          [_] "={edx}" (edx),
+        : [_] "{eax}" (eax),
+          [_] "{ecx}" (ecx),
+    );
+    return ecx;
 }
 
 pub const Aes128Gcm = if (compiled) Dispatch(crypto.core.aes.Aes128, crypto.aead.aes_gcm.Aes128Gcm) else crypto.aead.aes_gcm.Aes128Gcm;
@@ -68,6 +99,7 @@ fn Dispatch(comptime Aes: type, comptime Std: type) type {
 const V = @Vector(16, u8);
 const V64 = @Vector(2, u64);
 
+// ---- AArch64 primitives
 inline fn aesRound(st: V, rk: V) V {
     return asm (
         \\ .arch_extension aes
@@ -89,9 +121,32 @@ inline fn aesLast(st: V, rk: V) V {
     );
 }
 
+// ---- x86_64 primitives
+inline fn aesEnc(st: V, rk: V) V {
+    return asm ("aesenc %[k], %[o]"
+        : [o] "=x" (-> V),
+        : [i] "0" (st),
+          [k] "x" (rk),
+    );
+}
+
+inline fn aesEncLast(st: V, rk: V) V {
+    return asm ("aesenclast %[k], %[o]"
+        : [o] "=x" (-> V),
+        : [i] "0" (st),
+          [k] "x" (rk),
+    );
+}
+
 /// 64x64 -> 128 carry-less multiply of the low lanes.
 inline fn pmullLo(a: V64, b: V64) V64 {
-    return asm (
+    if (is_x86) {
+        return asm ("pclmulqdq $0x00, %[b], %[o]"
+            : [o] "=x" (-> V64),
+            : [i] "0" (a),
+              [b] "x" (b),
+        );
+    } else return asm (
         \\ .arch_extension aes
         \\ pmull %[o].1q, %[a].1d, %[b].1d
         : [o] "=w" (-> V64),
@@ -102,7 +157,13 @@ inline fn pmullLo(a: V64, b: V64) V64 {
 
 /// 64x64 -> 128 carry-less multiply of the high lanes.
 inline fn pmullHi(a: V64, b: V64) V64 {
-    return asm (
+    if (is_x86) {
+        return asm ("pclmulqdq $0x11, %[b], %[o]"
+            : [o] "=x" (-> V64),
+            : [i] "0" (a),
+              [b] "x" (b),
+        );
+    } else return asm (
         \\ .arch_extension aes
         \\ pmull2 %[o].1q, %[a].2d, %[b].2d
         : [o] "=w" (-> V64),
@@ -224,11 +285,26 @@ fn AesGcm(comptime Aes: type) type {
             return ks;
         }
 
+        /// N blocks through all rounds, interleaved.
+        inline fn encN(comptime N: usize, ks: *const Keys, s: *[N]V) void {
+            if (is_x86) {
+                inline for (0..N) |j| s[j] ^= ks[0];
+                inline for (1..rounds) |r| {
+                    inline for (0..N) |j| s[j] = aesEnc(s[j], ks[r]);
+                }
+                inline for (0..N) |j| s[j] = aesEncLast(s[j], ks[rounds]);
+            } else {
+                inline for (0..rounds - 1) |r| {
+                    inline for (0..N) |j| s[j] = aesRound(s[j], ks[r]);
+                }
+                inline for (0..N) |j| s[j] = aesLast(s[j], ks[rounds - 1]) ^ ks[rounds];
+            }
+        }
+
         inline fn encBlock(ks: *const Keys, b: V) V {
-            var s = b;
-            inline for (0..rounds - 1) |r| s = aesRound(s, ks[r]);
-            s = aesLast(s, ks[rounds - 1]);
-            return s ^ ks[rounds];
+            var s: [1]V = .{b};
+            encN(1, ks, &s);
+            return s[0];
         }
 
         inline fn counterBlock(base: @Vector(4, u32), ctr: u32) V {
@@ -241,11 +317,8 @@ fn AesGcm(comptime Aes: type) type {
         inline fn ctr8(ks: *const Keys, base: @Vector(4, u32), ctr: u32, dst: *[128]u8, src: *const [128]u8) void {
             var s: [8]V = undefined;
             inline for (0..8) |j| s[j] = counterBlock(base, ctr +% @as(u32, j));
-            inline for (0..rounds - 1) |r| {
-                inline for (0..8) |j| s[j] = aesRound(s[j], ks[r]);
-            }
+            encN(8, ks, &s);
             inline for (0..8) |j| {
-                s[j] = aesLast(s[j], ks[rounds - 1]) ^ ks[rounds];
                 const in: V = src[j * 16 ..][0..16].*;
                 dst[j * 16 ..][0..16].* = in ^ s[j];
             }

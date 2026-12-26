@@ -17,8 +17,12 @@ jobs:
         with:
           version: 0.17.1
 
-      - name: Unit tests
+      - name: Unit tests (Debug)
         run: zig build test --summary all
+
+      # Debug 在 x86_64 上用自研后端，fast_gcm 的内联汇编路径只在 LLVM 后端编译：再用 ReleaseSafe 跑一遍。
+      - name: Unit tests (ReleaseSafe, native)
+        run: zig build test -Doptimize=ReleaseSafe --summary all
 
       # 产物会在别的 runner 上运行：不能用 native CPU。
       - name: Build (ReleaseSafe, x86_64_v3+aes+pclmul)
