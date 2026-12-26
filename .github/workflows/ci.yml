@@ -20,8 +20,9 @@ jobs:
       - name: Unit tests
         run: zig build test --summary all
 
-      - name: Build (ReleaseSafe)
-        run: zig build -Doptimize=ReleaseSafe
+      # 产物会在别的 runner 上运行：不能用 native CPU。
+      - name: Build (ReleaseSafe, x86_64_v3+aes+pclmul)
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=x86_64_v3+aes+pclmul
 
       - uses: actions/upload-artifact@v4
         with:
@@ -60,10 +61,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
+      - uses: mlugg/setup-zig@v2
         with:
-          name: zig-bin
-          path: zig-out/bin
+          version: 0.17.1
+
+      - name: Build (ReleaseFast, native)
+        run: zig build -Doptimize=ReleaseFast
 
       - name: Download shadowsocks-rust (latest)
         env:
