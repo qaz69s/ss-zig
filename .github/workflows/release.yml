@@ -1,0 +1,61 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build
+        run: |
+          set -e
+          mkdir -p dist
+          build() { # <asset 后缀> <zig 参数...>
+            local name=$1; shift
+            rm -rf zig-out
+            zig build -Doptimize=ReleaseSafe -Dstrip=true "$@"
+            cp zig-out/bin/ss-server "dist/ss-server-$name"
+            cp zig-out/bin/ss-client "dist/ss-client-$name"
+          }
+          build x86_64    -Dtarget=x86_64-linux
+          build x86_64-v3 -Dtarget=x86_64-linux -Dcpu=x86_64_v3+aes+pclmul
+          build aarch64   -Dtarget=aarch64-linux
+          chmod +x dist/*
+          file dist/*
+          (cd dist && sha256sum ss-* > sha256sums.txt && cat sha256sums.txt)
+
+      - name: Smoke test (server + client + curl via socks5, ss:// link)
+        run: |
+          set -e
+          K=$(openssl rand -base64 16)
+          for v in x86_64 x86_64-v3; do
+            LOG_LEVEL=info dist/ss-server-$v -l "[::]:18388" -m 2022-blake3-aes-128-gcm -k "$K" & S=$!
+            sleep 1
+            dist/ss-client-$v -l 127.0.0.1:11080 -s 127.0.0.1:18388 -m 2022-blake3-aes-128-gcm -k "$K" & C=$!
+            sleep 1
+            curl -fsS --max-time 15 -x socks5h://127.0.0.1:11080 https://www.example.com -o /dev/null -w "$v 2022 %{http_code}\n"
+            kill $C; wait $C 2>/dev/null || true
+            LINK="ss://$(printf '%s' "2022-blake3-aes-128-gcm:$K" | base64 -w0 | tr '+/' '-_' | tr -d '=')@127.0.0.1:18388#smoke"
+            dist/ss-client-$v -l 127.0.0.1:11081 -s "$LINK" & C=$!
+            sleep 1
+            curl -fsS --max-time 15 -x socks5h://127.0.0.1:11081 https://www.example.com -o /dev/null -w "$v link %{http_code}\n"
+            kill $S $C; wait $S $C 2>/dev/null || true
+          done
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

@@ -1,0 +1,391 @@
+//! anytls-zig patch: AES-GCM for AArch64 with the Crypto Extensions.
+//!
+//! Drop-in replacement for `std.crypto.aead.aes_gcm.Aes{128,256}Gcm`
+//! (same `encrypt`/`decrypt` signature, bit-identical output).
+//!
+//! The fast path is selected at runtime (HWCAP_AES + HWCAP_PMULL on Linux),
+//! so even a `-Dcpu=baseline` AArch64 binary uses the Crypto Extensions when
+//! the CPU has them; when it is built for a CPU that has them (e.g.
+//! `-Dcpu=neoverse_n1`) the check is resolved at compile time. Everywhere
+//! else (x86_64, other backends, CPUs without the extension) the std
+//! implementation is used.
+//!
+//! Why: std's AArch64 path issues `aese` with a zero key followed by a
+//! separate `eor` with the round key (no AESE/AESMC fusion with the key) and
+//! its GHASH keeps the state in 128-bit integers (general-purpose register
+//! pairs), moving every operand between GPRs and SIMD registers around each
+//! `pmull`. Here the whole thing stays in vector registers, CTR runs 8 blocks
+//! at a time and GHASH aggregates 8 blocks per reduction. About 4.5x faster
+//! than std on Neoverse V2 (16 KiB records: ~4.5-5 GB/s vs ~1.05 GB/s).
+const std = @import("std");
+const builtin = @import("builtin");
+const mem = std.mem;
+const crypto = std.crypto;
+
+/// The fast code can be compiled for this target (the instructions are
+/// enabled per asm block with `.arch_extension`).
+const compiled = builtin.cpu.arch == .aarch64 and builtin.zig_backend == .stage2_llvm;
+
+/// Known at compile time to be usable.
+const static_ok = compiled and builtin.cpu.has(.aarch64, .aes);
+
+var runtime_state: std.atomic.Value(u8) = .init(0); // 0 unknown, 1 no, 2 yes
+
+/// True when the fast AES-GCM path runs on this CPU.
+pub fn available() bool {
+    if (static_ok) return true;
+    if (!compiled or builtin.os.tag != .linux) return false;
+    const st = runtime_state.load(.monotonic);
+    if (st != 0) return st == 2;
+    const hwcap = std.os.linux.getauxval(std.elf.AT.HWCAP);
+    const hwcap_aes = 1 << 3;
+    const hwcap_pmull = 1 << 4;
+    const ok = hwcap & hwcap_aes != 0 and hwcap & hwcap_pmull != 0;
+    runtime_state.store(if (ok) 2 else 1, .monotonic);
+    return ok;
+}
+
+pub const Aes128Gcm = if (compiled) Dispatch(crypto.core.aes.Aes128, crypto.aead.aes_gcm.Aes128Gcm) else crypto.aead.aes_gcm.Aes128Gcm;
+pub const Aes256Gcm = if (compiled) Dispatch(crypto.core.aes.Aes256, crypto.aead.aes_gcm.Aes256Gcm) else crypto.aead.aes_gcm.Aes256Gcm;
+
+fn Dispatch(comptime Aes: type, comptime Std: type) type {
+    const Fast = AesGcm(Aes);
+    return struct {
+        pub const tag_length = 16;
+        pub const nonce_length = 12;
+        pub const key_length = Aes.key_bits / 8;
+
+        pub fn encrypt(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8, key: [key_length]u8) void {
+            if (available()) Fast.encrypt(c, tag, m, ad, npub, key) else Std.encrypt(c, tag, m, ad, npub, key);
+        }
+
+        pub fn decrypt(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8, key: [key_length]u8) crypto.errors.AuthenticationError!void {
+            return if (available()) Fast.decrypt(m, c, tag, ad, npub, key) else Std.decrypt(m, c, tag, ad, npub, key);
+        }
+    };
+}
+
+const V = @Vector(16, u8);
+const V64 = @Vector(2, u64);
+
+inline fn aesRound(st: V, rk: V) V {
+    return asm (
+        \\ .arch_extension aes
+        \\ aese  %[o].16b, %[k].16b
+        \\ aesmc %[o].16b, %[o].16b
+        : [o] "=w" (-> V),
+        : [i] "0" (st),
+          [k] "w" (rk),
+    );
+}
+
+inline fn aesLast(st: V, rk: V) V {
+    return asm (
+        \\ .arch_extension aes
+        \\ aese  %[o].16b, %[k].16b
+        : [o] "=w" (-> V),
+        : [i] "0" (st),
+          [k] "w" (rk),
+    );
+}
+
+/// 64x64 -> 128 carry-less multiply of the low lanes.
+inline fn pmullLo(a: V64, b: V64) V64 {
+    return asm (
+        \\ .arch_extension aes
+        \\ pmull %[o].1q, %[a].1d, %[b].1d
+        : [o] "=w" (-> V64),
+        : [a] "w" (a),
+          [b] "w" (b),
+    );
+}
+
+/// 64x64 -> 128 carry-less multiply of the high lanes.
+inline fn pmullHi(a: V64, b: V64) V64 {
+    return asm (
+        \\ .arch_extension aes
+        \\ pmull2 %[o].1q, %[a].2d, %[b].2d
+        : [o] "=w" (-> V64),
+        : [a] "w" (a),
+          [b] "w" (b),
+    );
+}
+
+inline fn swap(x: V64) V64 {
+    return @shuffle(u64, x, undefined, [2]i32{ 1, 0 });
+}
+
+/// Load 16 bytes as the big-endian 128-bit integer std's GHASH uses
+/// (lane 0 = low 64 bits).
+inline fn loadBe(p: *const [16]u8) V64 {
+    const v: V = p.*;
+    const r = @shuffle(u8, v, undefined, [16]i32{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 });
+    return @bitCast(r);
+}
+
+inline fn storeBe(p: *[16]u8, x: V64) void {
+    const v: V = @bitCast(x);
+    p.* = @shuffle(u8, v, undefined, [16]i32{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 });
+}
+
+/// Unreduced 256-bit product accumulator (schoolbook: lo, mid, hi).
+const Acc = struct {
+    lo: V64 = @splat(0),
+    mid: V64 = @splat(0),
+    hi: V64 = @splat(0),
+
+    /// acc += x * h, with hs = swap(h) precomputed.
+    inline fn mulAdd(a: *Acc, x: V64, h: V64, hs: V64) void {
+        a.lo ^= pmullLo(x, h);
+        a.hi ^= pmullHi(x, h);
+        a.mid ^= pmullLo(x, hs) ^ pmullHi(x, hs);
+    }
+
+    /// Same reduction as std.crypto.ghash_polyval (shifted-key GHASH).
+    inline fn reduce(a: Acc) V64 {
+        const p64: V64 = .{ 0xc200000000000000, 0 };
+        const lo: V64 = .{ a.lo[0], a.lo[1] ^ a.mid[0] };
+        const hi: V64 = .{ a.hi[0] ^ a.mid[1], a.hi[1] };
+        const t = pmullLo(lo, p64);
+        const b = swap(lo) ^ t;
+        const c = pmullLo(b, p64);
+        const d = swap(b) ^ c;
+        return d ^ hi;
+    }
+};
+
+fn gfMul(x: V64, h: V64) V64 {
+    var a: Acc = .{};
+    a.mulAdd(x, h, swap(h));
+    return a.reduce();
+}
+
+const Ghash = struct {
+    /// h[i] = H^(i+1), hs[i] = swap(h[i]).
+    h: [8]V64,
+    hs: [8]V64,
+    acc: V64 = @splat(0),
+
+    fn init(key: *const [16]u8) Ghash {
+        var hh = mem.readInt(u128, key, .big);
+        // Shift the key by 1 bit to the left & reduce (as std does for GCM).
+        const carry = ((@as(u128, 0xc2) << 120) | 1) & (@as(u128, 0) -% (hh >> 127));
+        hh = (hh << 1) ^ carry;
+        var g: Ghash = undefined;
+        g.acc = @splat(0);
+        g.h[0] = @bitCast(hh);
+        for (1..8) |i| g.h[i] = gfMul(g.h[i - 1], g.h[0]);
+        for (0..8) |i| g.hs[i] = swap(g.h[i]);
+        return g;
+    }
+
+    inline fn block(g: *Ghash, x: V64) void {
+        var a: Acc = .{};
+        a.mulAdd(g.acc ^ x, g.h[0], g.hs[0]);
+        g.acc = a.reduce();
+    }
+
+    /// 8 blocks, one reduction.
+    inline fn blocks8(g: *Ghash, p: *const [128]u8) void {
+        var a: Acc = .{};
+        a.mulAdd(g.acc ^ loadBe(p[0..16]), g.h[7], g.hs[7]);
+        inline for (1..8) |j| {
+            a.mulAdd(loadBe(p[j * 16 ..][0..16]), g.h[7 - j], g.hs[7 - j]);
+        }
+        g.acc = a.reduce();
+    }
+
+    /// Any length; a partial last block is zero padded.
+    fn update(g: *Ghash, m: []const u8) void {
+        var i: usize = 0;
+        while (i + 128 <= m.len) : (i += 128) g.blocks8(m[i..][0..128]);
+        while (i + 16 <= m.len) : (i += 16) g.block(loadBe(m[i..][0..16]));
+        if (i < m.len) {
+            var last: [16]u8 = @splat(0);
+            @memcpy(last[0 .. m.len - i], m[i..]);
+            g.block(loadBe(&last));
+        }
+    }
+};
+
+fn AesGcm(comptime Aes: type) type {
+    const rounds = Aes.rounds;
+    return struct {
+        pub const tag_length = 16;
+        pub const nonce_length = 12;
+        pub const key_length = Aes.key_bits / 8;
+
+        const Keys = [rounds + 1]V;
+
+        fn expand(key: [key_length]u8) Keys {
+            const ctx = Aes.initEnc(key);
+            var ks: Keys = undefined;
+            inline for (0..rounds + 1) |i| ks[i] = @bitCast(ctx.key_schedule.round_keys[i].toBytes());
+            return ks;
+        }
+
+        inline fn encBlock(ks: *const Keys, b: V) V {
+            var s = b;
+            inline for (0..rounds - 1) |r| s = aesRound(s, ks[r]);
+            s = aesLast(s, ks[rounds - 1]);
+            return s ^ ks[rounds];
+        }
+
+        inline fn counterBlock(base: @Vector(4, u32), ctr: u32) V {
+            var c = base;
+            c[3] = @byteSwap(ctr);
+            return @bitCast(c);
+        }
+
+        /// 8 keystream blocks XORed into src -> dst.
+        inline fn ctr8(ks: *const Keys, base: @Vector(4, u32), ctr: u32, dst: *[128]u8, src: *const [128]u8) void {
+            var s: [8]V = undefined;
+            inline for (0..8) |j| s[j] = counterBlock(base, ctr +% @as(u32, j));
+            inline for (0..rounds - 1) |r| {
+                inline for (0..8) |j| s[j] = aesRound(s[j], ks[r]);
+            }
+            inline for (0..8) |j| {
+                s[j] = aesLast(s[j], ks[rounds - 1]) ^ ks[rounds];
+                const in: V = src[j * 16 ..][0..16].*;
+                dst[j * 16 ..][0..16].* = in ^ s[j];
+            }
+        }
+
+        /// Remaining (< 128 bytes) CTR, block by block.
+        fn ctrTail(ks: *const Keys, base: @Vector(4, u32), ctr_in: u32, dst: []u8, src: []const u8) void {
+            var ctr = ctr_in;
+            var i: usize = 0;
+            while (i < src.len) : (i += 16) {
+                const k: [16]u8 = @bitCast(encBlock(ks, counterBlock(base, ctr)));
+                ctr +%= 1;
+                const n = @min(16, src.len - i);
+                for (0..n) |x| dst[i + x] = src[i + x] ^ k[x];
+            }
+        }
+
+        fn setup(npub: [nonce_length]u8, key: [key_length]u8, ks: *Keys, g: *Ghash, base: *@Vector(4, u32)) [16]u8 {
+            ks.* = expand(key);
+            const h: [16]u8 = @bitCast(encBlock(ks, @splat(0)));
+            g.* = Ghash.init(&h);
+            var j: [16]u8 = undefined;
+            j[0..nonce_length].* = npub;
+            mem.writeInt(u32, j[nonce_length..][0..4], 1, .big);
+            base.* = @bitCast(j);
+            return @bitCast(encBlock(ks, @bitCast(j))); // E(K, J0)
+        }
+
+        fn finish(g: *Ghash, t: [16]u8, ad_len: usize, m_len: usize) [16]u8 {
+            const lens: V64 = .{ @as(u64, m_len) * 8, @as(u64, ad_len) * 8 };
+            g.block(lens);
+            var tag: [16]u8 = undefined;
+            storeBe(&tag, g.acc);
+            for (&tag, t) |*x, y| x.* ^= y;
+            return tag;
+        }
+
+        pub fn encrypt(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8, key: [key_length]u8) void {
+            std.debug.assert(c.len == m.len);
+            std.debug.assert(m.len <= 16 * ((1 << 32) - 2));
+            var ks: Keys = undefined;
+            var g: Ghash = undefined;
+            var base: @Vector(4, u32) = undefined;
+            const t = setup(npub, key, &ks, &g, &base);
+            g.update(ad);
+
+            var ctr: u32 = 2;
+            var i: usize = 0;
+            if (m.len >= 128) {
+                // Software-pipelined: GHASH chunk i-1 while chunk i is encrypted.
+                ctr8(&ks, base, ctr, c[0..128], m[0..128]);
+                ctr +%= 8;
+                i = 128;
+                while (i + 128 <= m.len) : (i += 128) {
+                    ctr8(&ks, base, ctr, c[i..][0..128], m[i..][0..128]);
+                    ctr +%= 8;
+                    g.blocks8(c[i - 128 ..][0..128]);
+                }
+                g.blocks8(c[i - 128 ..][0..128]);
+            }
+            if (i < m.len) {
+                ctrTail(&ks, base, ctr, c[i..m.len], m[i..]);
+                g.update(c[i..m.len]);
+            }
+            tag.* = finish(&g, t, ad.len, m.len);
+        }
+
+        pub fn decrypt(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8, key: [key_length]u8) crypto.errors.AuthenticationError!void {
+            std.debug.assert(c.len == m.len);
+            var ks: Keys = undefined;
+            var g: Ghash = undefined;
+            var base: @Vector(4, u32) = undefined;
+            const t = setup(npub, key, &ks, &g, &base);
+            g.update(ad);
+            // Single pass: GHASH each 128-byte chunk of ciphertext, then
+            // decrypt it (in-place and "dst = src - k" overlaps are safe: a
+            // chunk is fully read before any of it is overwritten). On a tag
+            // mismatch the output is wiped before returning, so no unverified
+            // plaintext is released (same contract as std / Go).
+            var ctr: u32 = 2;
+            var i: usize = 0;
+            while (i + 128 <= c.len) : (i += 128) {
+                g.blocks8(c[i..][0..128]);
+                ctr8(&ks, base, ctr, m[i..][0..128], c[i..][0..128]);
+                ctr +%= 8;
+            }
+            if (i < c.len) {
+                g.update(c[i..]);
+                ctrTail(&ks, base, ctr, m[i..c.len], c[i..]);
+            }
+            var computed = finish(&g, t, ad.len, c.len);
+            if (!crypto.timing_safe.eql([tag_length]u8, computed, tag)) {
+                crypto.secureZero(u8, &computed);
+                crypto.secureZero(u8, m);
+                return error.AuthenticationFailed;
+            }
+        }
+    };
+}
+
+test "fast_gcm matches std" {
+    if (!available()) return error.SkipZigTest;
+    const Std128 = crypto.aead.aes_gcm.Aes128Gcm;
+    const Std256 = crypto.aead.aes_gcm.Aes256Gcm;
+    var prng = std.Random.DefaultPrng.init(42);
+    const r = prng.random();
+    var m: [16400]u8 = undefined;
+    var c1: [16400]u8 = undefined;
+    var c2: [16400]u8 = undefined;
+    var back: [16400]u8 = undefined;
+    const lens = [_]usize{ 0, 1, 15, 16, 17, 31, 127, 128, 129, 255, 256, 1000, 4096, 16385, 16400 };
+    inline for (.{ .{ AesGcm(crypto.core.aes.Aes128), Std128 }, .{ AesGcm(crypto.core.aes.Aes256), Std256 } }) |pair| {
+        const F = pair[0];
+        const S = pair[1];
+        for (lens) |len| {
+            for ([_]usize{ 0, 5, 13, 40 }) |adl| {
+                var key: [F.key_length]u8 = undefined;
+                var nonce: [12]u8 = undefined;
+                var ad: [40]u8 = undefined;
+                r.bytes(&key);
+                r.bytes(&nonce);
+                r.bytes(&ad);
+                r.bytes(m[0..len]);
+                var t1: [16]u8 = undefined;
+                var t2: [16]u8 = undefined;
+                F.encrypt(c1[0..len], &t1, m[0..len], ad[0..adl], nonce, key);
+                S.encrypt(c2[0..len], &t2, m[0..len], ad[0..adl], nonce, key);
+                try std.testing.expectEqualSlices(u8, c2[0..len], c1[0..len]);
+                try std.testing.expectEqualSlices(u8, &t2, &t1);
+                try F.decrypt(back[0..len], c1[0..len], t1, ad[0..adl], nonce, key);
+                try std.testing.expectEqualSlices(u8, m[0..len], back[0..len]);
+                // Overlapping decrypt as tls.zig does it (cleartext 5 bytes
+                // ahead of the ciphertext inside one buffer).
+                var ov: [16400 + 5]u8 = undefined;
+                @memcpy(ov[5..][0..len], c1[0..len]);
+                try F.decrypt(ov[0..len], ov[5..][0..len], t1, ad[0..adl], nonce, key);
+                try std.testing.expectEqualSlices(u8, m[0..len], ov[0..len]);
+                t1[0] ^= 1;
+                try std.testing.expectError(error.AuthenticationFailed, F.decrypt(back[0..len], c1[0..len], t1, ad[0..adl], nonce, key));
+            }
+        }
+    }
+}

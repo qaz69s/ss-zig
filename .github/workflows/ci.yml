@@ -1,0 +1,89 @@
+name: ci
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['**']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Unit tests
+        run: zig build test --summary all
+
+      - name: Build (ReleaseSafe)
+        run: zig build -Doptimize=ReleaseSafe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zig-bin
+          path: zig-out/bin/
+
+  interop:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: zig-bin
+          path: zig-out/bin
+
+      - name: Download shadowsocks-rust (latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          chmod +x zig-out/bin/*
+          mkdir -p rust-bin
+          gh release download -R shadowsocks/shadowsocks-rust -p '*.x86_64-unknown-linux-gnu.tar.xz' -O ssr.tar.xz
+          tar -xJf ssr.tar.xz -C rust-bin
+          ls -l rust-bin
+          rust-bin/ssserver --version
+
+      - name: Interop (6 methods x 3 pairings x TCP/UDP)
+        run: scripts/interop.sh zig-out/bin rust-bin
+
+  bench:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: zig-bin
+          path: zig-out/bin
+
+      - name: Download shadowsocks-rust (latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          chmod +x zig-out/bin/*
+          mkdir -p rust-bin
+          gh release download -R shadowsocks/shadowsocks-rust -p '*.x86_64-unknown-linux-gnu.tar.xz' -O ssr.tar.xz
+          tar -xJf ssr.tar.xz -C rust-bin
+
+      - name: Bench (zig<->zig vs rust<->rust, one core each side)
+        run: |
+          nproc; grep -m1 'model name' /proc/cpuinfo; grep -o -m1 -w 'aes\|vaes\|vpclmulqdq\|avx512f' /proc/cpuinfo | sort -u | tr '\n' ' '; echo
+          {
+            echo "## Bench (MB/s, median (best); then proxy CPU s/GB per test)"
+            echo
+            echo "| method | pair | d1 | u1 | d8 | u8 | cpu d1 | cpu u1 | cpu d8 | cpu u8 |"
+            echo "|---|---|---|---|---|---|---|---|---|---|"
+            for m in 2022-blake3-aes-128-gcm aes-128-gcm; do
+              scripts/bench.sh -z zig-out/bin -R rust-bin -m $m -p zz,rr -r 3
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
