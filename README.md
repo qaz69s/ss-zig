@@ -119,6 +119,3 @@ AES-GCM 微基准（同一台机器，16 KiB chunk）：std `Aes128Gcm` 约 1150
 （`src/fast_gcm.zig`：AES-NI 8 块并行 CTR 与 PCLMULQDQ 8 块聚合 GHASH 交织，运行时检测 CPU 特性）约 3600 MB/s。
 在没有 AES-NI 的 CPU 上自动回落到 std 实现（此时每条流会预先展开轮密钥和 GHASH 密钥幂）。
 
-## 许可
-
-MIT
