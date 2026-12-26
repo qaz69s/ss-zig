@@ -28,6 +28,12 @@ jobs:
       - name: Build (ReleaseSafe, x86_64_v3+aes+pclmul)
         run: zig build -Doptimize=ReleaseSafe -Dcpu=x86_64_v3+aes+pclmul
 
+      - name: Cross-compile check (aarch64, x86_64 baseline)
+        run: |
+          zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-linux -p out-aarch64
+          zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux -Dcpu=baseline -p out-x86_64
+          file out-*/bin/*
+
       - uses: actions/upload-artifact@v4
         with:
           name: zig-bin

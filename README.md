@@ -98,7 +98,26 @@ CI（`.github/workflows/ci.yml`）在每次推送时：
    UDP 用 SOCKS5 UDP ASSOCIATE 向 `8.8.8.8:53` 查询 DNS（`scripts/interop.sh`）；
 3. 基准测试 zig↔zig 与 rust↔rust（`scripts/bench.sh`）。
 
-<!-- BENCH -->
+## 性能
+
+GitHub Actions `ubuntu-latest`（Intel Xeon Platinum 8370C，2 vCPU）上的一次结果。客户端一侧（压测端 + 代理客户端）
+绑 CPU 0，服务端一侧（代理服务端 + 目标）绑 CPU 1，相当于两台单核机器；目标为本地原始 TCP 源/汇
+（`scripts/bench/anybench.c`），单流 500 MB、8 流各 100 MB，MB = 10^6 字节，数值为 3 次的中位数（最好值）。
+对照组为 shadowsocks-rust 1.25.0 官方 release（`x86_64-unknown-linux-gnu`），Zig 为本机 ReleaseFast 构建。
+
+| 方法 | 组合 | 下载 1 流 | 上传 1 流 | 下载 8 流 | 上传 8 流 | 代理 CPU s/GB |
+|--|--|--|--|--|--|--|
+| 2022-blake3-aes-128-gcm | zig→zig | 874.6 (883.3) | 813.6 (975.1) | 891.1 (921.8) | 756.4 (897.0) | 1.79–1.92 |
+| 2022-blake3-aes-128-gcm | rust→rust | 1189.6 (1198.1) | 1247.9 (1269.8) | 1049.8 (1075.8) | 867.3 (903.1) | 1.09–1.53 |
+| aes-128-gcm | zig→zig | 925.5 (936.3) | 905.4 (907.4) | 861.2 (896.4) | 866.2 (880.0) | 1.79–1.84 |
+| aes-128-gcm | rust→rust | 1070.0 (1080.6) | 986.7 (1005.6) | 938.6 (994.7) | 836.0 (849.1) | 1.31–1.62 |
+
+「代理 CPU」是代理客户端 + 服务端两个进程每传输 1 GB 消耗的 CPU 秒数。不同 runner 的 CPU 型号差别很大，
+绝对值只适合同一次运行内比较；每次推送的结果见 Actions 里 `bench` 任务的 Summary。
+
+AES-GCM 微基准（同一台机器，16 KiB chunk）：std `Aes128Gcm` 约 1150 MB/s，本项目的 x86_64 一遍式实现
+（`src/fast_gcm.zig`：AES-NI 8 块并行 CTR 与 PCLMULQDQ 8 块聚合 GHASH 交织，运行时检测 CPU 特性）约 3600 MB/s。
+在没有 AES-NI 的 CPU 上自动回落到 std 实现（此时每条流会预先展开轮密钥和 GHASH 密钥幂）。
 
 ## 许可
 
