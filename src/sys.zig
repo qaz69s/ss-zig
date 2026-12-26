@@ -82,7 +82,7 @@ pub fn iovc(s: []const u8) iovec_const {
     return .{ .base = s.ptr, .len = s.len };
 }
 
-pub fn iov(s: []u8) iovec {
+pub fn iovMut(s: []u8) iovec {
     return .{ .base = s.ptr, .len = s.len };
 }
 

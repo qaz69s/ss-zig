@@ -347,6 +347,7 @@ fn AesGcm(comptime Aes: type) type {
 }
 
 test "fast_gcm matches std" {
+    if (comptime !compiled) return error.SkipZigTest;
     if (!available()) return error.SkipZigTest;
     const Std128 = crypto.aead.aes_gcm.Aes128Gcm;
     const Std256 = crypto.aead.aes_gcm.Aes256Gcm;
