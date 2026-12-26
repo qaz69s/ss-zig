@@ -68,6 +68,9 @@ jobs:
       - name: Build (ReleaseFast, native)
         run: zig build -Doptimize=ReleaseFast
 
+      - name: AEAD micro benchmark
+        run: zig build crypto-bench -Doptimize=ReleaseFast
+
       - name: Download shadowsocks-rust (latest)
         env:
           GH_TOKEN: ${{ github.token }}

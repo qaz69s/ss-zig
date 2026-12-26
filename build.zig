@@ -33,6 +33,17 @@ pub fn build(b: *std.Build) void {
         b.step(step_name, b.fmt("Run {s}", .{e.name})).dependOn(&run.step);
     }
 
+    const cb = b.addExecutable(.{
+        .name = "ss-crypto-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/crypto_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ss", .module = common }},
+        }),
+    });
+    b.step("crypto-bench", "Run AEAD micro benchmark").dependOn(&b.addRunArtifact(cb).step);
+
     const tests = b.addTest(.{ .root_module = common });
     b.step("test", "Run unit tests").dependOn(&b.addRunArtifact(tests).step);
 }

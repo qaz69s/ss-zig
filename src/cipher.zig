@@ -10,6 +10,7 @@ const fast_gcm = @import("fast_gcm.zig");
 
 const Aes128Gcm = fast_gcm.Aes128Gcm;
 const Aes256Gcm = fast_gcm.Aes256Gcm;
+pub const fast_gcm_aes128 = Aes128Gcm;
 const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 pub const XChaCha20Poly1305 = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
 const HkdfSha1 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.HmacSha1);
@@ -96,28 +97,110 @@ fn incNonce(n: *[12]u8) void {
     }
 }
 
+/// 预先展开好 AES 轮密钥与 GHASH 密钥幂的 AES-GCM 上下文。
+///
+/// std 的 `AesGcm.encrypt/decrypt` 每次调用都要重做 AES 密钥扩展、计算 H 及其幂；
+/// SS 的 TCP 流每个 chunk 要做两次 AEAD（长度 + payload），所以把这些放到每条流
+/// 初始化时做一次，之后每个 chunk 只拷贝一份 GHASH 模板。输出与 std 逐位一致。
+pub fn GcmCtx(comptime Aes: type) type {
+    const Ghash = std.crypto.onetimeauth.Ghash;
+    const modes = std.crypto.core.modes;
+    return struct {
+        const Self = @This();
+        pub const key_length = Aes.key_bits / 8;
+        const Ctx = @TypeOf(Aes.initEnc(@as([key_length]u8, @splat(0))));
+
+        aes: Ctx,
+        /// 已算好全部 16 个 H 幂的 GHASH 初始状态。
+        mac0: Ghash,
+        h: [16]u8,
+
+        pub fn init(key: [key_length]u8) Self {
+            const aes = Aes.initEnc(key);
+            var h: [16]u8 = undefined;
+            aes.encrypt(&h, &@splat(0));
+            return .{ .aes = aes, .h = h, .mac0 = Ghash.initForBlockCount(&h, 1 << 20) };
+        }
+
+        fn tagFor(self: *const Self, c: []const u8, j: *[16]u8, out: *[tag_len]u8) void {
+            var mac = self.mac0;
+            mac.update(c);
+            mac.pad();
+            var final_block: [16]u8 = undefined;
+            std.mem.writeInt(u64, final_block[0..8], 0, .big);
+            std.mem.writeInt(u64, final_block[8..16], @as(u64, c.len) * 8, .big);
+            mac.update(&final_block);
+            mac.final(out);
+            var t: [16]u8 = undefined;
+            std.mem.writeInt(u32, j[12..16], 1, .big);
+            self.aes.encrypt(&t, j);
+            for (out, t) |*o, x| o.* ^= x;
+        }
+
+        /// 原地加密（无附加数据）。
+        pub fn seal(self: *const Self, data: []u8, tag: *[tag_len]u8, nonce: [12]u8) void {
+            var j: [16]u8 = undefined;
+            j[0..12].* = nonce;
+            std.mem.writeInt(u32, j[12..16], 2, .big);
+            modes.ctr(Ctx, self.aes, data, data, j, .big);
+            self.tagFor(data, &j, tag);
+        }
+
+        /// 原地解密（无附加数据）。
+        pub fn open(self: *const Self, data: []u8, tag: [tag_len]u8, nonce: [12]u8) !void {
+            var j: [16]u8 = undefined;
+            j[0..12].* = nonce;
+            var computed: [tag_len]u8 = undefined;
+            self.tagFor(data, &j, &computed);
+            if (!std.crypto.timing_safe.eql([tag_len]u8, computed, tag)) return error.AuthenticationFailed;
+            std.mem.writeInt(u32, j[12..16], 2, .big);
+            modes.ctr(Ctx, self.aes, data, data, j, .big);
+        }
+    };
+}
+
+pub const Gcm128 = GcmCtx(std.crypto.core.aes.Aes128);
+pub const Gcm256 = GcmCtx(std.crypto.core.aes.Aes256);
+
 /// 一个方向上的 AEAD 状态（子密钥 + nonce 计数器）。
 pub const Aead = struct {
     kind: Kind,
     key: [max_key_len]u8,
     nonce: [12]u8 = @splat(0),
+    /// AES 方法的预展开上下文（aarch64 有快速实现时不用，见 fast_gcm.zig）。
+    ctx: Ctx = .none,
+
+    const Ctx = union(enum) { none, aes128: Gcm128, aes256: Gcm256 };
 
     pub fn init(k: Kind, subkey: []const u8) Aead {
         var a: Aead = .{ .kind = k, .key = @splat(0) };
         @memcpy(a.key[0..subkey.len], subkey);
+        if (!fast_gcm.available()) switch (k) {
+            .aes128gcm => a.ctx = .{ .aes128 = Gcm128.init(a.key[0..16].*) },
+            .aes256gcm => a.ctx = .{ .aes256 = Gcm256.init(a.key) },
+            .chacha20poly1305 => {},
+        };
         return a;
     }
 
     /// 原地加密 data，tag 写到 tag，nonce 自增。
     pub fn seal(self: *Aead, data: []u8, tag: *[tag_len]u8) void {
-        sealWith(self.kind, &self.key, self.nonce, data, tag);
+        switch (self.ctx) {
+            .none => sealWith(self.kind, &self.key, self.nonce, data, tag),
+            .aes128 => |*c| c.seal(data, tag, self.nonce),
+            .aes256 => |*c| c.seal(data, tag, self.nonce),
+        }
         incNonce(&self.nonce);
     }
 
     /// 原地解密，nonce 自增（失败时也不再使用该流）。
     pub fn open(self: *Aead, data: []u8, tag: [tag_len]u8) !void {
         defer incNonce(&self.nonce);
-        try openWith(self.kind, &self.key, self.nonce, data, tag);
+        switch (self.ctx) {
+            .none => try openWith(self.kind, &self.key, self.nonce, data, tag),
+            .aes128 => |*c| try c.open(data, tag, self.nonce),
+            .aes256 => |*c| try c.open(data, tag, self.nonce),
+        }
     }
 };
 
@@ -230,6 +313,44 @@ test "aead roundtrip in place" {
         try b.open(&data, tag);
         try std.testing.expectEqualStrings("hello shadowsocks", &data);
         key[0] = 1;
+    }
+}
+
+test "cached gcm matches std" {
+    const Std128 = std.crypto.aead.aes_gcm.Aes128Gcm;
+    const Std256 = std.crypto.aead.aes_gcm.Aes256Gcm;
+    var prng = std.Random.DefaultPrng.init(1);
+    const r = prng.random();
+    var m: [70000]u8 = undefined;
+    r.bytes(&m);
+    const lens = [_]usize{ 0, 1, 2, 15, 16, 17, 100, 352, 1400, 5248, 16383, 16384, 65535, 70000 };
+    var k32: [32]u8 = undefined;
+    r.bytes(&k32);
+    var nonce: [12]u8 = undefined;
+    r.bytes(&nonce);
+    const g128 = Gcm128.init(k32[0..16].*);
+    const g256 = Gcm256.init(k32);
+    for (lens) |len| {
+        var a: [70000]u8 = undefined;
+        var b: [70000]u8 = undefined;
+        var ta: [16]u8 = undefined;
+        var tb: [16]u8 = undefined;
+        // 128
+        Std128.encrypt(a[0..len], &ta, m[0..len], &.{}, nonce, k32[0..16].*);
+        @memcpy(b[0..len], m[0..len]);
+        g128.seal(b[0..len], &tb, nonce);
+        try std.testing.expectEqualSlices(u8, a[0..len], b[0..len]);
+        try std.testing.expectEqualSlices(u8, &ta, &tb);
+        try g128.open(b[0..len], tb, nonce);
+        try std.testing.expectEqualSlices(u8, m[0..len], b[0..len]);
+        // 256
+        Std256.encrypt(a[0..len], &ta, m[0..len], &.{}, nonce, k32);
+        @memcpy(b[0..len], m[0..len]);
+        g256.seal(b[0..len], &tb, nonce);
+        try std.testing.expectEqualSlices(u8, a[0..len], b[0..len]);
+        try std.testing.expectEqualSlices(u8, &ta, &tb);
+        tb[3] ^= 1;
+        try std.testing.expectError(error.AuthenticationFailed, g256.open(b[0..len], tb, nonce));
     }
 }
 
