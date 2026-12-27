@@ -12,7 +12,8 @@ shadowsocks-rust 6 种方法互通、bench）全绿，且没有已知的崩溃�
 | 207ab8e | 修复 evloop 注册竞态：新连接改由 worker 线程自己 EPOLL_CTL_ADD（pending 链表 + eventfd） | 修掉并发连接时二次释放解码缓冲导致的段错误（ARM 上 ~50 条并发半开连接必现） |
 | b5b1673 | 撤掉向量化 Poly1305 实验 | P=4/8/16 只有 120–570 MB/s，远慢于标量 |
 | 534f71a | Decoder.compact 用 `@memmove` 替代 `std.mem.copyForwards`（逐字节循环） | 2022 方法 64 KiB chunk 时 compact 占客户端 18.5% CPU；ARM 2022-aes 单流 1628 → 1926 MB/s，追平/超过 ss-rust |
-| （本提交） | AArch64 的 AEAD 也改用 2^64 进制 Poly1305 | 缝合循环里瓶颈是指令数（前端），2^64 每块指令约少 2.5 倍；微基准 AEAD 0.98→1.10 GB/s，端到端 2022-chacha 712→777 MB/s |
+| 2489323 | AArch64 的 AEAD 也改用 2^64 进制 Poly1305 | 缝合循环里瓶颈是指令数（前端），2^64 每块指令约少 2.5 倍；微基准 AEAD 0.98→1.10 GB/s，端到端 2022-chacha 712→777 MB/s |
+| （本提交） | Poly64 改用 OpenSSL 的 s1 = r1 + (r1>>2) 形式（每块 4 宽乘 + 2 窄乘，原来 6 宽乘） | ARM 微基准 Poly1305 2.34→2.73 GB/s，AEAD 1.10→1.14 GB/s；x86 同样受益 |
 
 ## 实测（Neoverse-V2，2 vCPU 沙箱，bench.sh 绑核，MB/s：d1 / u1 / d8 / u8）
 
