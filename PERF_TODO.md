@@ -11,7 +11,8 @@ shadowsocks-rust 6 种方法互通、bench）全绿，且没有已知的崩溃�
 | 2e766fe..4668ff7 | 自研 ChaCha20-Poly1305、AES-GCM 每流缓存、VAES 256 位、UDP 2022 缓存、epoll 事件循环 | 见 README |
 | 207ab8e | 修复 evloop 注册竞态：新连接改由 worker 线程自己 EPOLL_CTL_ADD（pending 链表 + eventfd） | 修掉并发连接时二次释放解码缓冲导致的段错误（ARM 上 ~50 条并发半开连接必现） |
 | b5b1673 | 撤掉向量化 Poly1305 实验 | P=4/8/16 只有 120–570 MB/s，远慢于标量 |
-| （本提交） | Decoder.compact 用 `@memmove` 替代 `std.mem.copyForwards`（逐字节循环） | 2022 方法 64 KiB chunk 时 compact 占客户端 18.5% CPU；ARM 2022-aes 单流 1628 → 1926 MB/s，追平/超过 ss-rust |
+| 534f71a | Decoder.compact 用 `@memmove` 替代 `std.mem.copyForwards`（逐字节循环） | 2022 方法 64 KiB chunk 时 compact 占客户端 18.5% CPU；ARM 2022-aes 单流 1628 → 1926 MB/s，追平/超过 ss-rust |
+| （本提交） | AArch64 的 AEAD 也改用 2^64 进制 Poly1305 | 缝合循环里瓶颈是指令数（前端），2^64 每块指令约少 2.5 倍；微基准 AEAD 0.98→1.10 GB/s，端到端 2022-chacha 712→777 MB/s |
 
 ## 实测（Neoverse-V2，2 vCPU 沙箱，bench.sh 绑核，MB/s：d1 / u1 / d8 / u8）
 
@@ -19,16 +20,18 @@ shadowsocks-rust 6 种方法互通、bench）全绿，且没有已知的崩溃�
 |--|--|--|
 | 2022-blake3-aes-128-gcm | 1926 / 1936 / 1768 / 1771 | 1827 / 1811 / 1751 / 1694 |
 | aes-128-gcm | 1918 / 1904 / 1746 / 1746 | 1873 / 1669 / 1732 / 1435 |
-| 2022-blake3-chacha20-poly1305 | 712 / 709 / 685 / 689 | 842 / 845 / 827 / 832 |
+| 2022-blake3-chacha20-poly1305 | 777 / 780 / 762 / 755 | 842 / 845 / 827 / 832 |
 
 内存（RSS，客户端/服务端）：空闲 zig 0.9/0.9 MB vs rust 5.7/5.0 MB；压测峰值 4.0/3.6 vs 8.4/7.3；
 200 并发连接 1.4/1.4 vs 15.6/18.4。
 
 ## 剩余工作（按优先级）
 
-1. **ARM ChaCha20-Poly1305 比 ss-rust（ring）慢约 15–20%**。微基准（16 KiB）：ChaCha20 单独约 1.3 GB/s，
-   Poly1305 单独约 2.6 GB/s，合起来约 0.96 GB/s。思路：NEON 8 路之外再加 1–2 个标量 GPR 块并行；
-   评估 Poly1305 在 ARM 上的 2^44 四块聚合是否还能提速。
+1. **ARM ChaCha20-Poly1305 仍比 ss-rust（ring）慢约 8%**（777 vs 842 MB/s）。微基准（16 KiB）：ChaCha20 单独约 1.3 GB/s，
+   Poly1305(2^64) 单独约 2.3 GB/s，缝合后约 1.10 GB/s。已试过但更慢、已放弃：
+   - NEON 8 路之外加 1/2/4 个标量 GPR 块（Zig 写法下 LLVM 处理不好，降到 520–950 MB/s）；
+   - 把 Poly1305 分组摊到 20 个半轮里（inline 展开过大，降到 880 MB/s）。
+   还可以试：减少 Core(8) 轮循环里的 q 寄存器溢出（每个双轮约 16 次 ldr/str）、ring 式非缝合的 NEON Poly1305（2^26）。
 2. 同步到 anytls-zig：最新 fast_chacha（含 x86 2^64 Poly1305）和本分支的修复。
 3. README 的性能表还是优化前的旧数据，需要换成新结果。
 

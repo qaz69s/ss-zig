@@ -13,9 +13,9 @@
 //! N is 8 on AArch64 (two NEON registers per word, enough ILP for 4 SIMD pipes)
 //! and with AVX2, 16 with AVX-512, 4 elsewhere.
 //!
-//! Poly1305 processes four blocks per reduction (Horner with r^4, r^3, r^2, r
-//! in radix 2^44) which breaks the multiply/carry dependency chain of the
-//! one-block-at-a-time loop.
+//! Poly1305 runs in general-purpose registers (radix 2^64) and is "stitched"
+//! into the ChaCha rounds, so its multiplies overlap with the vector work.
+//! A radix-2^44 four-block variant (`Poly44`) is kept for reference/tests.
 const std = @import("std");
 const builtin = @import("builtin");
 const mem = std.mem;
@@ -271,7 +271,12 @@ pub fn hchacha20(key: [32]u8, n16: [16]u8) [32]u8 {
 /// one block at a time, the same arithmetic as std (measured ~1.4x faster than the
 /// radix-2^44 aggregated version on a Xeon 6975P). Elsewhere (AArch64 and others):
 /// radix 2^44 with 4 blocks per reduction (~1.2x faster than std on Neoverse V2).
-pub const Poly1305 = if (builtin.cpu.arch == .x86_64) Poly64 else Poly44;
+/// Radix 2^64 everywhere. On AArch64 the 2^44 four-block version is ~10% faster
+/// on its own (shorter dependency chain), but in the stitched AEAD loop the
+/// Poly1305 work only has to hide behind the vector ChaCha rounds, and there the
+/// instruction count is what matters: 2^64 needs ~2.5x fewer instructions per
+/// block, so the AEAD is ~12% faster with it (Neoverse V2, 16 KiB: 1.10 vs 0.98 GB/s).
+pub const Poly1305 = Poly64;
 
 pub const Poly64 = struct {
     r: [2]u64,
