@@ -13,7 +13,7 @@ pub const udp = @import("udp.zig");
 pub const inbound = @import("inbound.zig");
 pub const uri = @import("uri.zig");
 
-pub const version = "ss-zig 0.1.0";
+pub const version = "ss-zig 0.2.0";
 
 test {
     _ = cipher;
