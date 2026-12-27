@@ -35,6 +35,12 @@ pub const compiled = (is_arm or is_x86) and builtin.zig_backend == .stage2_llvm;
 /// ~3.5 GB/s on a Xeon Platinum 8573C).
 const use_vex = is_x86 and builtin.cpu.has(.x86, .avx);
 
+/// x86_64 built for a CPU with VAES + VPCLMULQDQ (e.g. `-Dcpu=x86_64_v4` /
+/// native on Ice Lake+, Zen 3+... Zen 4): the 8-block loop runs on 256-bit
+/// registers, two blocks per AES / carry-less multiply instruction.
+const use_vaes = is_x86 and compiled and use_vex and builtin.cpu.has(.x86, .vaes) and
+    builtin.cpu.has(.x86, .vpclmulqdq) and builtin.cpu.has(.x86, .avx2);
+
 /// Known at compile time to be usable.
 const static_ok = compiled and (if (is_arm)
     builtin.cpu.has(.aarch64, .aes)
@@ -242,6 +248,76 @@ inline fn pmullHi(a: V64, b: V64) V64 {
     );
 }
 
+// ---- x86_64 VAES / VPCLMULQDQ (256-bit) primitives
+const W = @Vector(32, u8);
+const W64 = @Vector(4, u64);
+
+inline fn aesEncW(st: W, rk: W) W {
+    return asm ("vaesenc %[k], %[s], %[o]"
+        : [o] "=x" (-> W),
+        : [s] "x" (st),
+          [k] "x" (rk),
+    );
+}
+
+inline fn aesEncLastW(st: W, rk: W) W {
+    return asm ("vaesenclast %[k], %[s], %[o]"
+        : [o] "=x" (-> W),
+        : [s] "x" (st),
+          [k] "x" (rk),
+    );
+}
+
+inline fn clmulLoW(a: W64, b: W64) W64 {
+    return asm ("vpclmulqdq $0x00, %[b], %[a], %[o]"
+        : [o] "=x" (-> W64),
+        : [a] "x" (a),
+          [b] "x" (b),
+    );
+}
+
+inline fn clmulHiW(a: W64, b: W64) W64 {
+    return asm ("vpclmulqdq $0x11, %[b], %[a], %[o]"
+        : [o] "=x" (-> W64),
+        : [a] "x" (a),
+          [b] "x" (b),
+    );
+}
+
+inline fn dupW(v: V) W {
+    return @shuffle(u8, v, undefined, [32]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 });
+}
+
+inline fn pairW(a: V, b: V) W {
+    return @shuffle(u8, a, b, [32]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12, -13, -14, -15, -16 });
+}
+
+inline fn pair64(a: V64, b: V64) W64 {
+    return @shuffle(u64, a, b, [4]i32{ 0, 1, -1, -2 });
+}
+
+/// Byte-reverse each 128-bit lane (GHASH big-endian block order).
+inline fn revW(w: W) W64 {
+    return @bitCast(@shuffle(u8, w, undefined, [32]i32{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16 }));
+}
+
+/// 8 blocks as they flow through the bulk loop.
+const Chunk = if (use_vaes) [4]W else [8]V;
+
+inline fn loadChunk(p: *const [128]u8) Chunk {
+    var c: Chunk = undefined;
+    const n = c.len;
+    const sz = 128 / n;
+    inline for (0..n) |j| c[j] = p[j * sz ..][0..sz].*;
+    return c;
+}
+
+inline fn storeChunk(p: *[128]u8, c: *const Chunk) void {
+    const n = c.len;
+    const sz = 128 / n;
+    inline for (0..n) |j| p[j * sz ..][0..sz].* = c[j];
+}
+
 inline fn swap(x: V64) V64 {
     return @shuffle(u64, x, undefined, [2]i32{ 1, 0 });
 }
@@ -252,6 +328,10 @@ inline fn loadBe(p: *const [16]u8) V64 {
     const v: V = p.*;
     const r = @shuffle(u8, v, undefined, [16]i32{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 });
     return @bitCast(r);
+}
+
+inline fn revV(v: V) V64 {
+    return @bitCast(@shuffle(u8, v, undefined, [16]i32{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 }));
 }
 
 inline fn storeBe(p: *[16]u8, x: V64) void {
@@ -316,20 +396,43 @@ const Ghash = struct {
         g.acc = a.reduce();
     }
 
-    /// 8 blocks, one reduction.
-    inline fn blocks8(g: *Ghash, p: *const [128]u8) void {
-        var a: Acc = .{};
-        a.mulAdd(g.acc ^ loadBe(p[0..16]), g.h[7], g.hs[7]);
-        inline for (1..8) |j| {
-            a.mulAdd(loadBe(p[j * 16 ..][0..16]), g.h[7 - j], g.hs[7 - j]);
+    /// 8 blocks already in registers (as loaded from memory), one reduction.
+    inline fn blocks8v(g: *Ghash, v: *const Chunk) void {
+        if (use_vaes) {
+            // Block pair k = blocks 2k, 2k+1 times H^(8-2k), H^(7-2k).
+            var lo: W64 = @splat(0);
+            var hi: W64 = @splat(0);
+            var mid: W64 = @splat(0);
+            inline for (0..4) |k| {
+                var x = revW(v[k]);
+                if (k == 0) x ^= pair64(g.acc, @splat(0));
+                const h = pair64(g.h[7 - 2 * k], g.h[6 - 2 * k]);
+                const hs = pair64(g.hs[7 - 2 * k], g.hs[6 - 2 * k]);
+                lo ^= clmulLoW(x, h);
+                hi ^= clmulHiW(x, h);
+                mid ^= clmulLoW(x, hs) ^ clmulHiW(x, hs);
+            }
+            const a: Acc = .{
+                .lo = @shuffle(u64, lo, undefined, [2]i32{ 0, 1 }) ^ @shuffle(u64, lo, undefined, [2]i32{ 2, 3 }),
+                .hi = @shuffle(u64, hi, undefined, [2]i32{ 0, 1 }) ^ @shuffle(u64, hi, undefined, [2]i32{ 2, 3 }),
+                .mid = @shuffle(u64, mid, undefined, [2]i32{ 0, 1 }) ^ @shuffle(u64, mid, undefined, [2]i32{ 2, 3 }),
+            };
+            g.acc = a.reduce();
+            return;
         }
+        var a: Acc = .{};
+        a.mulAdd(g.acc ^ revV(v[0]), g.h[7], g.hs[7]);
+        inline for (1..8) |j| a.mulAdd(revV(v[j]), g.h[7 - j], g.hs[7 - j]);
         g.acc = a.reduce();
     }
 
     /// Any length; a partial last block is zero padded.
     fn update(g: *Ghash, m: []const u8) void {
         var i: usize = 0;
-        while (i + 128 <= m.len) : (i += 128) g.blocks8(m[i..][0..128]);
+        while (i + 128 <= m.len) : (i += 128) {
+            const c = loadChunk(m[i..][0..128]);
+            g.blocks8v(&c);
+        }
         while (i + 16 <= m.len) : (i += 16) g.block(loadBe(m[i..][0..16]));
         if (i < m.len) {
             var last: [16]u8 = @splat(0);
@@ -383,15 +486,32 @@ fn AesGcm(comptime Aes: type) type {
             return @bitCast(c);
         }
 
-        /// 8 keystream blocks XORed into src -> dst.
-        inline fn ctr8(ks: *const Keys, base: @Vector(4, u32), ctr: u32, dst: *[128]u8, src: *const [128]u8) void {
+        /// 8 keystream blocks (counters ctr .. ctr+7).
+        inline fn keystream8(ks: *const Keys, base: @Vector(4, u32), ctr: u32) Chunk {
+            if (use_vaes) {
+                var s: [4]W = undefined;
+                inline for (0..4) |k| s[k] = pairW(counterBlock(base, ctr +% @as(u32, 2 * k)), counterBlock(base, ctr +% @as(u32, 2 * k + 1)));
+                inline for (0..4) |k| s[k] ^= dupW(ks[0]);
+                inline for (1..rounds) |r| {
+                    const rk = dupW(ks[r]);
+                    inline for (0..4) |k| s[k] = aesEncW(s[k], rk);
+                }
+                const rl = dupW(ks[rounds]);
+                inline for (0..4) |k| s[k] = aesEncLastW(s[k], rl);
+                return s;
+            }
             var s: [8]V = undefined;
             inline for (0..8) |j| s[j] = counterBlock(base, ctr +% @as(u32, j));
             encN(8, ks, &s);
-            inline for (0..8) |j| {
-                const in: V = src[j * 16 ..][0..16].*;
-                dst[j * 16 ..][0..16].* = in ^ s[j];
-            }
+            return s;
+        }
+
+        /// ctr8 that also returns the output blocks.
+        inline fn ctr8v(ks: *const Keys, base: @Vector(4, u32), ctr: u32, dst: *[128]u8, src: *const [128]u8, out: *Chunk) void {
+            const s = keystream8(ks, base, ctr);
+            const in = loadChunk(src);
+            inline for (0..out.len) |j| out[j] = in[j] ^ s[j];
+            storeChunk(dst, out);
         }
 
         /// Remaining (< 128 bytes) CTR, block by block.
@@ -483,15 +603,20 @@ fn AesGcm(comptime Aes: type) type {
             var i: usize = 0;
             if (m.len >= 128) {
                 // Software-pipelined: GHASH chunk i-1 while chunk i is encrypted.
-                ctr8(&ks, base, ctr, c[0..128], m[0..128]);
+                // Software-pipelined: GHASH chunk i-1 (kept in registers) while
+                // chunk i is encrypted.
+                var prev: Chunk = undefined;
+                ctr8v(&ks, base, ctr, c[0..128], m[0..128], &prev);
                 ctr +%= 8;
                 i = 128;
                 while (i + 128 <= m.len) : (i += 128) {
-                    ctr8(&ks, base, ctr, c[i..][0..128], m[i..][0..128]);
+                    var cur: Chunk = undefined;
+                    ctr8v(&ks, base, ctr, c[i..][0..128], m[i..][0..128], &cur);
                     ctr +%= 8;
-                    g.blocks8(c[i - 128 ..][0..128]);
+                    g.blocks8v(&prev);
+                    prev = cur;
                 }
-                g.blocks8(c[i - 128 ..][0..128]);
+                g.blocks8v(&prev);
             }
             if (i < m.len) {
                 ctrTail(&ks, base, ctr, c[i..m.len], m[i..]);
@@ -520,8 +645,14 @@ fn AesGcm(comptime Aes: type) type {
             var ctr: u32 = 2;
             var i: usize = 0;
             while (i + 128 <= c.len) : (i += 128) {
-                g.blocks8(c[i..][0..128]);
-                ctr8(&ks, base, ctr, m[i..][0..128], c[i..][0..128]);
+                // Load the chunk once: GHASH and the XOR both use the registers,
+                // so the in-place store can't stall the hash.
+                const in = loadChunk(c[i..][0..128]);
+                const s = keystream8(&ks, base, ctr);
+                g.blocks8v(&in);
+                var o: Chunk = undefined;
+                inline for (0..o.len) |j| o[j] = in[j] ^ s[j];
+                storeChunk(m[i..][0..128], &o);
                 ctr +%= 8;
             }
             if (i < c.len) {
