@@ -78,11 +78,6 @@ pub fn main(init: std.process.Init) !void {
             t0 = nowNs();
             for (0..iters) |_| std.crypto.onetimeauth.Poly1305.create(&tag, d, &key);
             report("std Poly1305 only", size, iters * size, nowNs() - t0);
-            inline for (.{ 4, 8, 16 }) |P| {
-                t0 = nowNs();
-                for (0..iters) |_| ss.fast_chacha.poly_vec.mac(P, &tag, d, &key);
-                report(std.fmt.comptimePrint("vec Poly1305 P={d}", .{P}), size, iters * size, nowNs() - t0);
-            }
         }
 
         const aes = std.crypto.core.aes.Aes128.initEnc(key[0..16].*);
