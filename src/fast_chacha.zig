@@ -267,8 +267,152 @@ pub fn hchacha20(key: [32]u8, n16: [16]u8) [32]u8 {
 
 // ------------------------------------------------------------------ Poly1305
 
+/// x86_64 (mulx / 64x64->128 is cheap and the carry chain is short): radix 2^64,
+/// one block at a time, the same arithmetic as std (measured ~1.4x faster than the
+/// radix-2^44 aggregated version on a Xeon 6975P). Elsewhere (AArch64 and others):
+/// radix 2^44 with 4 blocks per reduction (~1.2x faster than std on Neoverse V2).
+pub const Poly1305 = if (builtin.cpu.arch == .x86_64) Poly64 else Poly44;
+
+pub const Poly64 = struct {
+    r: [2]u64,
+    h: [3]u64 = .{ 0, 0, 0 },
+    pad: [2]u64,
+    buf: [16]u8 = undefined,
+    leftover: usize = 0,
+
+    pub fn init(key: *const [32]u8) Poly64 {
+        return .{
+            .r = .{
+                mem.readInt(u64, key[0..8], .little) & 0x0ffffffc0fffffff,
+                mem.readInt(u64, key[8..16], .little) & 0x0ffffffc0ffffffc,
+            },
+            .pad = .{ mem.readInt(u64, key[16..24], .little), mem.readInt(u64, key[24..32], .little) },
+        };
+    }
+
+    inline fn adc(a: u64, b: u64, c: u1) struct { u64, u1 } {
+        const v1 = @addWithOverflow(a, b);
+        const v2 = @addWithOverflow(v1[0], c);
+        return .{ v2[0], v1[1] | v2[1] };
+    }
+
+    inline fn step(r: [2]u64, h: [3]u64, m: *const [16]u8, hibit: u64) [3]u64 {
+        const mulWide = std.math.mulWide;
+        const in0 = mem.readInt(u64, m[0..8], .little);
+        const in1 = mem.readInt(u64, m[8..16], .little);
+        var v = @addWithOverflow(h[0], in0);
+        var h0 = v[0];
+        v = adc(h[1], in1, v[1]);
+        var h1 = v[0];
+        var h2 = h[2] +% v[1] +% hibit;
+
+        const m0 = mulWide(u64, h0, r[0]);
+        const h1r0 = mulWide(u64, h1, r[0]);
+        const h0r1 = mulWide(u64, h0, r[1]);
+        const h2r0 = mulWide(u64, h2, r[0]);
+        const h1r1 = mulWide(u64, h1, r[1]);
+        const m3 = mulWide(u64, h2, r[1]);
+        const m1 = h1r0 +% h0r1;
+        const m2 = h2r0 +% h1r1;
+
+        const t0: u64 = @truncate(m0);
+        v = @addWithOverflow(@as(u64, @truncate(m1)), @as(u64, @truncate(m0 >> 64)));
+        const t1 = v[0];
+        v = adc(@as(u64, @truncate(m2)), @as(u64, @truncate(m1 >> 64)), v[1]);
+        const t2 = v[0];
+        v = adc(@as(u64, @truncate(m3)), @as(u64, @truncate(m2 >> 64)), v[1]);
+        const t3 = v[0];
+
+        h0 = t0;
+        h1 = t1;
+        h2 = t2 & 3;
+        const cclo = t2 & ~@as(u64, 3);
+        const cchi = t3;
+        v = @addWithOverflow(h0, cclo);
+        h0 = v[0];
+        v = adc(h1, cchi, v[1]);
+        h1 = v[0];
+        h2 +%= v[1];
+        const cc = (cclo | (@as(u128, cchi) << 64)) >> 2;
+        v = @addWithOverflow(h0, @as(u64, @truncate(cc)));
+        h0 = v[0];
+        v = adc(h1, @as(u64, @truncate(cc >> 64)), v[1]);
+        h1 = v[0];
+        h2 +%= v[1];
+        return .{ h0, h1, h2 };
+    }
+
+    inline fn group(p: *const Poly64, h: [3]u64, m: *const [64]u8) [3]u64 {
+        var x = h;
+        inline for (0..4) |j| x = step(p.r, x, m[j * 16 ..][0..16], 1);
+        return x;
+    }
+
+    fn blocks(p: *Poly64, m: []const u8, hibit: u64) void {
+        var h = p.h;
+        var i: usize = 0;
+        while (i + 16 <= m.len) : (i += 16) h = step(p.r, h, m[i..][0..16], hibit);
+        p.h = h;
+    }
+
+    pub fn update(p: *Poly64, m_: []const u8) void {
+        var m = m_;
+        if (p.leftover > 0) {
+            const want = @min(16 - p.leftover, m.len);
+            @memcpy(p.buf[p.leftover..][0..want], m[0..want]);
+            p.leftover += want;
+            m = m[want..];
+            if (p.leftover < 16) return;
+            p.blocks(&p.buf, 1);
+            p.leftover = 0;
+        }
+        const full = m.len & ~@as(usize, 15);
+        if (full > 0) p.blocks(m[0..full], 1);
+        const rest = m.len - full;
+        if (rest > 0) {
+            @memcpy(p.buf[0..rest], m[full..]);
+            p.leftover = rest;
+        }
+    }
+
+    pub fn pad16(p: *Poly64) void {
+        if (p.leftover == 0) return;
+        @memset(p.buf[p.leftover..], 0);
+        p.blocks(&p.buf, 1);
+        p.leftover = 0;
+    }
+
+    pub fn final(p: *Poly64, out: *[16]u8) void {
+        if (p.leftover > 0) {
+            p.buf[p.leftover] = 1;
+            @memset(p.buf[p.leftover + 1 ..], 0);
+            p.blocks(&p.buf, 0);
+        }
+        var h0 = p.h[0];
+        var h1 = p.h[1];
+        const h2 = p.h[2];
+        var v = @subWithOverflow(h0, 0xfffffffffffffffb);
+        const hp0 = v[0];
+        const w = @subWithOverflow(h1, 0xffffffffffffffff);
+        const w2 = @subWithOverflow(w[0], v[1]);
+        const hp1 = w2[0];
+        const b1: u1 = w[1] | w2[1];
+        const x = @subWithOverflow(h2, 3);
+        const x2 = @subWithOverflow(x[0], b1);
+        const borrow: u1 = x[1] | x2[1];
+        const mask = @as(u64, borrow) -% 1;
+        h0 ^= mask & (h0 ^ hp0);
+        h1 ^= mask & (h1 ^ hp1);
+        v = @addWithOverflow(h0, p.pad[0]);
+        const o1 = h1 +% p.pad[1] +% v[1];
+        mem.writeInt(u64, out[0..8], v[0], .little);
+        mem.writeInt(u64, out[8..16], o1, .little);
+        crypto.secureZero(u8, mem.asBytes(p));
+    }
+};
+
 /// Radix 2^44 Poly1305 (limbs 44/44/42), 4 blocks per reduction.
-pub const Poly1305 = struct {
+pub const Poly44 = struct {
     const mask44: u64 = (1 << 44) - 1;
     const mask42: u64 = (1 << 42) - 1;
 
@@ -312,13 +456,13 @@ pub const Poly1305 = struct {
         return .{ r[0] * 20, r[1] * 20, r[2] * 20 };
     }
 
-    pub fn init(key: *const [32]u8) Poly1305 {
+    pub fn init(key: *const [32]u8) Poly44 {
         const t0 = mem.readInt(u64, key[0..8], .little);
         const t1 = mem.readInt(u64, key[8..16], .little);
         const r0 = t0 & 0xffc0fffffff;
         const r1 = ((t0 >> 44) | (t1 << 20)) & 0xfffffc0ffff;
         const r2 = (t1 >> 24) & 0x00ffffffc0f;
-        var p: Poly1305 = .{
+        var p: Poly44 = .{
             .r = undefined,
             .s = undefined,
             .pad = .{ mem.readInt(u64, key[16..24], .little), mem.readInt(u64, key[24..32], .little) },
@@ -345,7 +489,7 @@ pub const Poly1305 = struct {
     }
 
     /// h' = (h + m0) r^4 + m1 r^3 + m2 r^2 + m3 r (four full blocks).
-    inline fn group(p: *const Poly1305, h: [3]u64, m: *const [64]u8) [3]u64 {
+    inline fn group(p: *const Poly44, h: [3]u64, m: *const [64]u8) [3]u64 {
         var x0 = load(m[0..16], 1);
         x0[0] += h[0];
         x0[1] += h[1];
@@ -358,7 +502,7 @@ pub const Poly1305 = struct {
         return carry(d[0], d[1], d[2]);
     }
 
-    fn blocks(p: *Poly1305, m: []const u8, hibit: u64) void {
+    fn blocks(p: *Poly44, m: []const u8, hibit: u64) void {
         var h = p.h;
         var i: usize = 0;
         while (i + 64 <= m.len) : (i += 64) {
@@ -383,7 +527,7 @@ pub const Poly1305 = struct {
         p.h = h;
     }
 
-    pub fn update(p: *Poly1305, m_: []const u8) void {
+    pub fn update(p: *Poly44, m_: []const u8) void {
         var m = m_;
         if (p.leftover > 0) {
             const want = @min(16 - p.leftover, m.len);
@@ -404,14 +548,14 @@ pub const Poly1305 = struct {
     }
 
     /// Zero-pad to a 16-byte boundary (AEAD construction).
-    pub fn pad16(p: *Poly1305) void {
+    pub fn pad16(p: *Poly44) void {
         if (p.leftover == 0) return;
         @memset(p.buf[p.leftover..], 0);
         p.blocks(&p.buf, 1);
         p.leftover = 0;
     }
 
-    pub fn final(p: *Poly1305, out: *[16]u8) void {
+    pub fn final(p: *Poly44, out: *[16]u8) void {
         if (p.leftover > 0) {
             p.buf[p.leftover] = 1;
             @memset(p.buf[p.leftover + 1 ..], 0);
@@ -623,6 +767,11 @@ test "fast chacha20poly1305 matches std" {
 }
 
 test "poly1305 matches std (incremental, edge values)" {
+    try polyTest(Poly44);
+    try polyTest(Poly64);
+}
+
+fn polyTest(comptime P: type) !void {
     var prng = std.Random.DefaultPrng.init(9);
     const r = prng.random();
     var msg: [1000]u8 = undefined;
@@ -635,7 +784,7 @@ test "poly1305 matches std (incremental, edge values)" {
         var a: [16]u8 = undefined;
         var b: [16]u8 = undefined;
         crypto.onetimeauth.Poly1305.create(&a, msg[0..len], &key);
-        var p = Poly1305.init(&key);
+        var p = P.init(&key);
         var off: usize = 0;
         while (off < len) {
             const n = @min(len - off, r.uintLessThan(usize, 130));
