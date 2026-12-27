@@ -46,6 +46,8 @@ pub const Conn = struct {
     dead: bool = false,
     /// 连接结束时调用（释放两个方向的缓冲等）。
     freeFn: *const fn (c: *Conn) void,
+    /// 等待 worker 接收的连接链表（register 用，worker 线程里才加进 epoll）。
+    next_pending: ?*Conn = null,
 };
 
 const Status = enum { wait, budget, done, err };
@@ -104,8 +106,46 @@ fn run(p: *Pump) Status {
 
 const Worker = struct {
     ep: Fd,
+    /// 唤醒用 eventfd：register 把连接挂到 pending 后写它。
+    wake: Fd,
     queue: ?*Pump = null,
     garbage: std.ArrayListUnmanaged(*Conn) = .empty,
+    pending_mutex: std.Io.Mutex = .init,
+    pending: ?*Conn = null,
+
+    /// 在 worker 线程里把新连接加进 epoll。
+    ///
+    /// 必须由 worker 自己做：如果在握手线程里逐个 EPOLL_CTL_ADD，第一个 fd 加进去后
+    /// worker 就可能已经开始跑这条连接、甚至出错关掉两个 fd 并释放它，这时第二个 ADD
+    /// 失败（EBADF），握手线程再按失败回滚就会二次释放解码缓冲（并发连接多时必现的段错误）。
+    fn adopt(w: *Worker) void {
+        var cnt: u64 = undefined;
+        _ = linux.read(w.wake, @ptrCast(&cnt), @sizeOf(u64));
+        w.pending_mutex.lockUncancelable(rt.io);
+        var list = w.pending;
+        w.pending = null;
+        w.pending_mutex.unlock(rt.io);
+        while (list) |c| {
+            list = c.next_pending;
+            c.next_pending = null;
+            var ok = true;
+            for (c.fds, 0..) |fd, i| {
+                var ev: linux.epoll_event = .{
+                    .events = EPOLL.IN | EPOLL.OUT | EPOLL.RDHUP | EPOLL.ET,
+                    .data = .{ .u64 = @as(u64, @intFromPtr(c)) | i },
+                };
+                const rc = linux.epoll_ctl(w.ep, EPOLL.CTL_ADD, fd, &ev);
+                if (linux.errno(rc) != .SUCCESS) {
+                    log.warn("epoll_ctl add: {t}", .{linux.errno(rc)});
+                    ok = false;
+                    break;
+                }
+            }
+            // 加失败的连接直接关掉（kill 会把已加进去的 fd 摘掉）；
+            // 两个 fd 都加进去后边沿触发会立刻报 EPOLLOUT，worker 随即跑两个方向。
+            if (!ok) w.kill(c);
+        }
+    }
 
     fn enqueue(w: *Worker, p: *Pump) void {
         if (p.queued) return;
@@ -167,6 +207,10 @@ const Worker = struct {
             };
             for (evs[0..n]) |ev| {
                 const tagged = ev.data.u64;
+                if (tagged == 0) {
+                    w.adopt();
+                    continue;
+                }
                 const c: *Conn = @ptrFromInt(@as(usize, @intCast(tagged & ~@as(u64, 1))));
                 if (c.dead) continue;
                 const fd = c.fds[@intCast(tagged & 1)];
@@ -219,11 +263,20 @@ fn startWorkers() bool {
     for (ws) |*w| {
         const rc = linux.epoll_create1(EPOLL.CLOEXEC);
         if (linux.errno(rc) != .SUCCESS) break;
-        w.* = .{ .ep = @intCast(rc) };
-        rt.spawn(Worker.loop, .{w}) catch {
+        const efd = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (linux.errno(efd) != .SUCCESS) {
+            _ = linux.close(@intCast(rc));
+            break;
+        }
+        w.* = .{ .ep = @intCast(rc), .wake = @intCast(efd) };
+        var wev: linux.epoll_event = .{ .events = EPOLL.IN | EPOLL.ET, .data = .{ .u64 = 0 } };
+        const arc = linux.epoll_ctl(w.ep, EPOLL.CTL_ADD, w.wake, &wev);
+        const spawned = linux.errno(arc) == .SUCCESS and if (rt.spawn(Worker.loop, .{w})) |_| true else |_| false;
+        if (!spawned) {
+            _ = linux.close(w.wake);
             _ = linux.close(w.ep);
             break;
-        };
+        }
         started += 1;
     }
     if (started == 0) {
@@ -247,25 +300,21 @@ pub fn available() bool {
 }
 
 /// 把一条已握手的连接交给事件循环。c.fds 必须是事件循环自己的 fd（调用方先 dup），
-/// 成功后由事件循环负责关闭它们并调用 freeFn。失败返回 false，所有权仍在调用方。
+/// 成功后由事件循环负责关闭它们并调用 freeFn（即使之后加进 epoll 失败也是）。
+/// 失败返回 false，此时 worker 从未见过这条连接，所有权仍在调用方。
 pub fn register(c: *Conn) bool {
     if (!ensureInit()) return false;
     for (c.fds) |fd| if (!setNonBlock(fd)) return false;
     c.pumps[0].conn = c;
     c.pumps[1].conn = c;
     const w = &workers[next_worker.fetchAdd(1, .monotonic) % workers.len];
-    for (c.fds, 0..) |fd, i| {
-        var ev: linux.epoll_event = .{
-            .events = EPOLL.IN | EPOLL.OUT | EPOLL.RDHUP | EPOLL.ET,
-            .data = .{ .u64 = @as(u64, @intFromPtr(c)) | i },
-        };
-        if (linux.errno(linux.epoll_ctl(w.ep, EPOLL.CTL_ADD, fd, &ev)) != .SUCCESS) {
-            if (i == 1) _ = linux.epoll_ctl(w.ep, EPOLL.CTL_DEL, c.fds[0], null);
-            return false;
-        }
-    }
-    // 注册时两个 fd 都可写，边沿触发会立刻报 EPOLLOUT，worker 随即跑一遍两个方向
-    // （包括握手阶段已经读进缓冲、还没处理的数据）。
+    w.pending_mutex.lockUncancelable(rt.io);
+    c.next_pending = w.pending;
+    w.pending = c;
+    w.pending_mutex.unlock(rt.io);
+    // 唤醒 worker（eventfd 计数溢出才会失败，实际不会；即便失败，下次唤醒也会一并接收）。
+    const one: u64 = 1;
+    _ = linux.write(w.wake, @ptrCast(&one), @sizeOf(u64));
     return true;
 }
 
