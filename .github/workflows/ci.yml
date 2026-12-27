@@ -42,6 +42,7 @@ jobs:
   interop:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -68,6 +69,7 @@ jobs:
   bench:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -79,7 +81,7 @@ jobs:
         run: zig build -Doptimize=ReleaseFast
 
       - name: AEAD micro benchmark
-        run: zig build crypto-bench -Doptimize=ReleaseFast
+        run: grep -m1 "model name" /proc/cpuinfo; zig build crypto-bench -Doptimize=ReleaseFast
 
       - name: Download shadowsocks-rust (latest)
         env:
@@ -93,7 +95,7 @@ jobs:
 
       - name: Bench (zig<->zig vs rust<->rust, one core each side)
         run: |
-          nproc; grep -m1 'model name' /proc/cpuinfo; grep -o -m1 -w 'aes\|vaes\|vpclmulqdq\|avx512f' /proc/cpuinfo | sort -u | tr '\n' ' '; echo
+          nproc; grep -m1 'model name' /proc/cpuinfo; grep -m1 flags /proc/cpuinfo; grep -o -m1 -w 'aes\|vaes\|vpclmulqdq\|avx512f' /proc/cpuinfo | sort -u | tr '\n' ' '; echo
           {
             echo "## Bench (MB/s, median (best); then proxy CPU s/GB per test)"
             echo

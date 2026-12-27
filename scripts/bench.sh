@@ -83,7 +83,7 @@ for pair in $(echo "$PAIRS" | tr , ' '); do
     t0=$(ticks)
     i=0
     while [ $i -lt "$RUNS" ]; do
-      v=$($CL "$BENCH" run $cp $TP $mode $mb $k 2>>"$W/err.log")
+      v=$($CL timeout 120 "$BENCH" run $cp $TP $mode $mb $k 2>>"$W/err.log" || echo FAIL)
       vals="$vals$v
 "
       i=$((i+1))

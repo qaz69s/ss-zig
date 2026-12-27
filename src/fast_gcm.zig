@@ -29,6 +29,11 @@ const crypto = std.crypto;
 const is_arm = builtin.cpu.arch == .aarch64;
 const is_x86 = builtin.cpu.arch == .x86_64;
 const compiled = (is_arm or is_x86) and builtin.zig_backend == .stage2_llvm;
+/// When the compiler itself emits VEX/EVEX code, our asm must be VEX encoded
+/// too: mixing legacy-SSE `aesenc`/`pclmulqdq` with dirty upper vector state
+/// is catastrophically slow on some Intel cores (measured ~20 MB/s instead of
+/// ~3.5 GB/s on a Xeon Platinum 8573C).
+const use_vex = is_x86 and builtin.cpu.has(.x86, .avx);
 
 /// Known at compile time to be usable.
 const static_ok = compiled and (if (is_arm)
@@ -123,6 +128,11 @@ inline fn aesLast(st: V, rk: V) V {
 
 // ---- x86_64 primitives
 inline fn aesEnc(st: V, rk: V) V {
+    if (use_vex) return asm ("vaesenc %[k], %[s], %[o]"
+        : [o] "=x" (-> V),
+        : [s] "x" (st),
+          [k] "x" (rk),
+    );
     return asm ("aesenc %[k], %[o]"
         : [o] "=x" (-> V),
         : [i] "0" (st),
@@ -131,6 +141,11 @@ inline fn aesEnc(st: V, rk: V) V {
 }
 
 inline fn aesEncLast(st: V, rk: V) V {
+    if (use_vex) return asm ("vaesenclast %[k], %[s], %[o]"
+        : [o] "=x" (-> V),
+        : [s] "x" (st),
+          [k] "x" (rk),
+    );
     return asm ("aesenclast %[k], %[o]"
         : [o] "=x" (-> V),
         : [i] "0" (st),
@@ -140,7 +155,13 @@ inline fn aesEncLast(st: V, rk: V) V {
 
 /// 64x64 -> 128 carry-less multiply of the low lanes.
 inline fn pmullLo(a: V64, b: V64) V64 {
-    if (is_x86) {
+    if (use_vex) {
+        return asm ("vpclmulqdq $0x00, %[b], %[a], %[o]"
+            : [o] "=x" (-> V64),
+            : [a] "x" (a),
+              [b] "x" (b),
+        );
+    } else if (is_x86) {
         return asm ("pclmulqdq $0x00, %[b], %[o]"
             : [o] "=x" (-> V64),
             : [i] "0" (a),
@@ -157,7 +178,13 @@ inline fn pmullLo(a: V64, b: V64) V64 {
 
 /// 64x64 -> 128 carry-less multiply of the high lanes.
 inline fn pmullHi(a: V64, b: V64) V64 {
-    if (is_x86) {
+    if (use_vex) {
+        return asm ("vpclmulqdq $0x11, %[b], %[a], %[o]"
+            : [o] "=x" (-> V64),
+            : [a] "x" (a),
+              [b] "x" (b),
+        );
+    } else if (is_x86) {
         return asm ("pclmulqdq $0x11, %[b], %[o]"
             : [o] "=x" (-> V64),
             : [i] "0" (a),
