@@ -7,12 +7,13 @@
 //! 两者的 TCP nonce 都是 12 字节小端计数器，每次加/解密后 +1。
 const std = @import("std");
 const fast_gcm = @import("fast_gcm.zig");
+const fast_chacha = @import("fast_chacha.zig");
 
 const Aes128Gcm = fast_gcm.Aes128Gcm;
 const Aes256Gcm = fast_gcm.Aes256Gcm;
 pub const fast_gcm_aes128 = Aes128Gcm;
-const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
-pub const XChaCha20Poly1305 = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+const ChaCha20Poly1305 = fast_chacha.ChaCha20Poly1305;
+pub const XChaCha20Poly1305 = fast_chacha.XChaCha20Poly1305;
 const HkdfSha1 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.HmacSha1);
 const Md5 = std.crypto.hash.Md5;
 const Blake3 = std.crypto.hash.Blake3;
@@ -163,43 +164,67 @@ pub const Gcm128 = GcmCtx(std.crypto.core.aes.Aes128);
 pub const Gcm256 = GcmCtx(std.crypto.core.aes.Aes256);
 
 /// 一个方向上的 AEAD 状态（子密钥 + nonce 计数器）。
+///
+/// AES 方法在建流时就把轮密钥和 GHASH 密钥幂算好（快速实现或 std 回落实现），
+/// 之后每个 chunk 只做 CTR + GHASH，不再重复密钥扩展。
 pub const Aead = struct {
     kind: Kind,
     key: [max_key_len]u8,
     nonce: [12]u8 = @splat(0),
-    /// AES 方法的预展开上下文（aarch64 有快速实现时不用，见 fast_gcm.zig）。
     ctx: Ctx = .none,
 
-    const Ctx = union(enum) { none, aes128: Gcm128, aes256: Gcm256 };
+    const Fast128 = if (fast_gcm.compiled) fast_gcm.Ctx128 else void;
+    const Fast256 = if (fast_gcm.compiled) fast_gcm.Ctx256 else void;
+    const Ctx = union(enum) { none, aes128: Gcm128, aes256: Gcm256, fast128: Fast128, fast256: Fast256 };
 
     pub fn init(k: Kind, subkey: []const u8) Aead {
         var a: Aead = .{ .kind = k, .key = @splat(0) };
         @memcpy(a.key[0..subkey.len], subkey);
-        if (!fast_gcm.available()) switch (k) {
-            .aes128gcm => a.ctx = .{ .aes128 = Gcm128.init(a.key[0..16].*) },
-            .aes256gcm => a.ctx = .{ .aes256 = Gcm256.init(a.key) },
+        switch (k) {
+            .aes128gcm => a.ctx = if (fast_gcm.compiled and fast_gcm.available())
+                .{ .fast128 = Fast128.init(a.key[0..16].*) }
+            else
+                .{ .aes128 = Gcm128.init(a.key[0..16].*) },
+            .aes256gcm => a.ctx = if (fast_gcm.compiled and fast_gcm.available())
+                .{ .fast256 = Fast256.init(a.key) }
+            else
+                .{ .aes256 = Gcm256.init(a.key) },
             .chacha20poly1305 => {},
-        };
+        }
         return a;
     }
 
     /// 原地加密 data，tag 写到 tag，nonce 自增。
     pub fn seal(self: *Aead, data: []u8, tag: *[tag_len]u8) void {
-        switch (self.ctx) {
-            .none => sealWith(self.kind, &self.key, self.nonce, data, tag),
-            .aes128 => |*c| c.seal(data, tag, self.nonce),
-            .aes256 => |*c| c.seal(data, tag, self.nonce),
-        }
+        self.sealAt(data, tag, self.nonce);
         incNonce(&self.nonce);
     }
 
     /// 原地解密，nonce 自增（失败时也不再使用该流）。
     pub fn open(self: *Aead, data: []u8, tag: [tag_len]u8) !void {
         defer incNonce(&self.nonce);
+        try self.openAt(data, tag, self.nonce);
+    }
+
+    /// 指定 nonce 原地加密（UDP 2022 AES：nonce 来自包头）。
+    pub fn sealAt(self: *const Aead, data: []u8, tag: *[tag_len]u8, nonce: [12]u8) void {
         switch (self.ctx) {
-            .none => try openWith(self.kind, &self.key, self.nonce, data, tag),
-            .aes128 => |*c| try c.open(data, tag, self.nonce),
-            .aes256 => |*c| try c.open(data, tag, self.nonce),
+            .none => sealWith(self.kind, &self.key, nonce, data, tag),
+            .aes128 => |*c| c.seal(data, tag, nonce),
+            .aes256 => |*c| c.seal(data, tag, nonce),
+            .fast128 => |*c| if (fast_gcm.compiled) c.encrypt(data, tag, data, &.{}, nonce) else unreachable,
+            .fast256 => |*c| if (fast_gcm.compiled) c.encrypt(data, tag, data, &.{}, nonce) else unreachable,
+        }
+    }
+
+    /// 指定 nonce 原地解密。
+    pub fn openAt(self: *const Aead, data: []u8, tag: [tag_len]u8, nonce: [12]u8) !void {
+        switch (self.ctx) {
+            .none => try openWith(self.kind, &self.key, nonce, data, tag),
+            .aes128 => |*c| try c.open(data, tag, nonce),
+            .aes256 => |*c| try c.open(data, tag, nonce),
+            .fast128 => |*c| if (fast_gcm.compiled) try c.decrypt(data, data, tag, &.{}, nonce) else unreachable,
+            .fast256 => |*c| if (fast_gcm.compiled) try c.decrypt(data, data, tag, &.{}, nonce) else unreachable,
         }
     }
 };
@@ -224,6 +249,34 @@ pub fn openWith(k: Kind, key: *const [max_key_len]u8, nonce: [12]u8, data: []u8,
 pub const Config = struct {
     method: Method,
     key: [max_key_len]u8 = @splat(0),
+    /// 2022 AES UDP 独立头用的 AES-ECB(PSK) 上下文，建配置时展开一次。
+    hdr: Hdr = .none,
+
+    const A128 = std.crypto.core.aes.Aes128;
+    const A256 = std.crypto.core.aes.Aes256;
+    pub const Hdr = union(enum) {
+        none,
+        a128: struct { enc: @TypeOf(A128.initEnc(@splat(0))), dec: @TypeOf(A128.initDec(@splat(0))) },
+        a256: struct { enc: @TypeOf(A256.initEnc(@splat(0))), dec: @TypeOf(A256.initDec(@splat(0))) },
+    };
+
+    pub fn hdrEncrypt(c: *const Config, blk: *[16]u8) void {
+        const src = blk.*;
+        switch (c.hdr) {
+            .a128 => |*h| h.enc.encrypt(blk, &src),
+            .a256 => |*h| h.enc.encrypt(blk, &src),
+            .none => unreachable,
+        }
+    }
+
+    pub fn hdrDecrypt(c: *const Config, blk: *[16]u8) void {
+        const src = blk.*;
+        switch (c.hdr) {
+            .a128 => |*h| h.dec.decrypt(blk, &src),
+            .a256 => |*h| h.dec.decrypt(blk, &src),
+            .none => unreachable,
+        }
+    }
 
     pub fn init(method: Method, password: []const u8) !Config {
         var c: Config = .{ .method = method };
@@ -233,6 +286,11 @@ pub const Config = struct {
             const n = dec.calcSizeForSlice(password) catch return error.InvalidPsk;
             if (n != kl) return error.InvalidPskLength;
             dec.decode(c.key[0..kl], password) catch return error.InvalidPsk;
+            switch (method) {
+                .blake3_aes_128_gcm => c.hdr = .{ .a128 = .{ .enc = A128.initEnc(c.key[0..16].*), .dec = A128.initDec(c.key[0..16].*) } },
+                .blake3_aes_256_gcm => c.hdr = .{ .a256 = .{ .enc = A256.initEnc(c.key), .dec = A256.initDec(c.key) } },
+                else => {},
+            }
         } else {
             evpBytesToKey(password, c.key[0..kl]);
         }
@@ -351,6 +409,39 @@ test "cached gcm matches std" {
         try std.testing.expectEqualSlices(u8, &ta, &tb);
         tb[3] ^= 1;
         try std.testing.expectError(error.AuthenticationFailed, g256.open(b[0..len], tb, nonce));
+    }
+}
+
+test "aead (cached contexts) matches std one-shot" {
+    const S128 = std.crypto.aead.aes_gcm.Aes128Gcm;
+    const S256 = std.crypto.aead.aes_gcm.Aes256Gcm;
+    const SC = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+    var prng = std.Random.DefaultPrng.init(3);
+    const r = prng.random();
+    var key: [32]u8 = undefined;
+    r.bytes(&key);
+    inline for (.{ Kind.aes128gcm, Kind.aes256gcm, Kind.chacha20poly1305 }) |k| {
+        var a = Aead.init(k, key[0..if (k == .aes128gcm) 16 else 32]);
+        var b = a;
+        for ([_]usize{ 2, 0, 1, 100, 1400, 16383, 65535 }) |len| {
+            var m: [65535]u8 = undefined;
+            r.bytes(m[0..len]);
+            var c1: [65535]u8 = undefined;
+            var t1: [16]u8 = undefined;
+            const nonce = a.nonce;
+            switch (k) {
+                .aes128gcm => S128.encrypt(c1[0..len], &t1, m[0..len], &.{}, nonce, key[0..16].*),
+                .aes256gcm => S256.encrypt(c1[0..len], &t1, m[0..len], &.{}, nonce, key),
+                .chacha20poly1305 => SC.encrypt(c1[0..len], &t1, m[0..len], &.{}, nonce, key),
+            }
+            var c2 = m;
+            var t2: [16]u8 = undefined;
+            a.seal(c2[0..len], &t2);
+            try std.testing.expectEqualSlices(u8, c1[0..len], c2[0..len]);
+            try std.testing.expectEqualSlices(u8, &t1, &t2);
+            try b.open(c2[0..len], t2);
+            try std.testing.expectEqualSlices(u8, m[0..len], c2[0..len]);
+        }
     }
 }
 

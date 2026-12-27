@@ -101,7 +101,7 @@ jobs:
             echo
             echo "| method | pair | d1 | u1 | d8 | u8 | cpu d1 | cpu u1 | cpu d8 | cpu u8 |"
             echo "|---|---|---|---|---|---|---|---|---|---|"
-            for m in 2022-blake3-aes-128-gcm aes-128-gcm; do
+            for m in 2022-blake3-aes-128-gcm aes-128-gcm 2022-blake3-chacha20-poly1305; do
               scripts/bench.sh -z zig-out/bin -R rust-bin -m $m -p zz,rr -r 3
             done
           } | tee -a "$GITHUB_STEP_SUMMARY"

@@ -87,6 +87,14 @@ ss-client -l 127.0.0.1:1080 -s 'ss://MjAyMi1ibGFrZTMtYWVzLTEyOC1nY206...@example
   服务端按客户端 session id（经典方法按客户端地址）建立 NAT 会话，空闲 120 秒回收；
   1024 个 packet id 的滑动窗口防重放。
 - **DNS**：出站域名解析结果缓存 60 秒。
+- **转发**：握手（读请求头、拨号、首包）在每连接线程里阻塞完成，之后两个方向交给 epoll 事件循环
+  （每 CPU 一个 worker，非阻塞 + 边沿触发）；新连接经 pending 链表 + eventfd 交给 worker，由 worker 自己加进 epoll。
+- **AES-GCM**（`src/fast_gcm.zig`）：AArch64 Crypto Extensions / x86_64 AES-NI + PCLMULQDQ 一遍式实现，
+  CTR 8 块并行与 GHASH 8 块聚合交织；编译目标带 VAES + VPCLMULQDQ 时走 256 位寄存器。运行时检测 CPU 特性，
+  没有硬件 AES 时回落到 std。每条流建流时展开轮密钥和 GHASH 密钥幂，之后每个 chunk 不再做密钥扩展。
+- **ChaCha20-Poly1305**（`src/fast_chacha.zig`）：ChaCha20 纵向多块 SIMD（AArch64 / AVX2 8 路，AVX-512 16 路，
+  双轮里没有 shuffle）；Poly1305 用 2^64 进制（OpenSSL 的 s1 = r1 + (r1>>2) 形式），并缝合进 ChaCha 轮循环，
+  乘法与向量运算重叠。
 
 ## 测试
 
@@ -100,22 +108,42 @@ CI（`.github/workflows/ci.yml`）在每次推送时：
 
 ## 性能
 
-GitHub Actions `ubuntu-latest`（Intel Xeon Platinum 8370C，2 vCPU）上的一次结果。客户端一侧（压测端 + 代理客户端）
-绑 CPU 0，服务端一侧（代理服务端 + 目标）绑 CPU 1，相当于两台单核机器；目标为本地原始 TCP 源/汇
-（`scripts/bench/anybench.c`），单流 500 MB、8 流各 100 MB，MB = 10^6 字节，数值为 3 次的中位数（最好值）。
-对照组为 shadowsocks-rust 1.25.0 官方 release（`x86_64-unknown-linux-gnu`），Zig 为本机 ReleaseFast 构建。
+两端都绑核：客户端一侧（压测端 + 代理客户端）绑 CPU 0，服务端一侧（代理服务端 + 目标）绑 CPU 1，
+相当于两台单核机器；目标为本地原始 TCP 源/汇（`scripts/bench/anybench.c`），单流 500 MB、8 流各 100 MB，
+MB = 10^6 字节，3 次取中位数。对照组为 shadowsocks-rust 1.25.0 官方 release。
 
-| 方法 | 组合 | 下载 1 流 | 上传 1 流 | 下载 8 流 | 上传 8 流 | 代理 CPU s/GB |
-|--|--|--|--|--|--|--|
-| 2022-blake3-aes-128-gcm | zig→zig | 874.6 (883.3) | 813.6 (975.1) | 891.1 (921.8) | 756.4 (897.0) | 1.79–1.92 |
-| 2022-blake3-aes-128-gcm | rust→rust | 1189.6 (1198.1) | 1247.9 (1269.8) | 1049.8 (1075.8) | 867.3 (903.1) | 1.09–1.53 |
-| aes-128-gcm | zig→zig | 925.5 (936.3) | 905.4 (907.4) | 861.2 (896.4) | 866.2 (880.0) | 1.79–1.84 |
-| aes-128-gcm | rust→rust | 1070.0 (1080.6) | 986.7 (1005.6) | 938.6 (994.7) | 836.0 (849.1) | 1.31–1.62 |
+### x86_64（GitHub Actions，AMD EPYC 9V74，2 vCPU）
 
-「代理 CPU」是代理客户端 + 服务端两个进程每传输 1 GB 消耗的 CPU 秒数。不同 runner 的 CPU 型号差别很大，
-绝对值只适合同一次运行内比较；每次推送的结果见 Actions 里 `bench` 任务的 Summary。
+| 方法 | ss-zig 下载 / 上传（1 流） | ss-rust | ss-zig 8 流 | ss-rust 8 流 | CPU s/GB zig / rust |
+|--|--|--|--|--|--|
+| 2022-blake3-aes-128-gcm | 1507 / 1454 | 1307 / 1267 | 1354 / 1379 | 1243 / 1257 | 1.07–1.16 / 1.05–1.20 |
+| aes-128-gcm | 1428 / 1303 | 992 / 883 | 1303 / 1360 | 1006 / 892 | 1.11–1.18 / 1.37–1.53 |
+| 2022-blake3-chacha20-poly1305 | 1091 / 1089 | 843 / 836 | 1010 / 1027 | 824 / 817 | 1.57–1.67 / 1.89–2.03 |
 
-AES-GCM 微基准（同一台机器，16 KiB chunk）：std `Aes128Gcm` 约 1150 MB/s，本项目的 x86_64 一遍式实现
-（`src/fast_gcm.zig`：AES-NI 8 块并行 CTR 与 PCLMULQDQ 8 块聚合 GHASH 交织，运行时检测 CPU 特性）约 3600 MB/s。
-在没有 AES-NI 的 CPU 上自动回落到 std 实现（此时每条流会预先展开轮密钥和 GHASH 密钥幂）。
+### AArch64（Neoverse V2，2 vCPU）
 
+| 方法 | ss-zig 下载 / 上传（1 流） | ss-rust | ss-zig 8 流 | ss-rust 8 流 |
+|--|--|--|--|--|
+| 2022-blake3-aes-128-gcm | 1926 / 1936 | 1827 / 1811 | 1768 / 1771 | 1751 / 1694 |
+| aes-128-gcm | 1918 / 1904 | 1873 / 1669 | 1746 / 1746 | 1732 / 1435 |
+| 2022-blake3-chacha20-poly1305 | 799 / 812 | 809 / 829 | 776 / 765 | 814 / 812 |
+
+「CPU s/GB」是代理客户端 + 服务端两个进程每传输 1 GB 消耗的 CPU 秒数。不同机器的 CPU 差别很大，
+绝对值只适合同一次运行内比较；每次推送的 x86_64 结果见 Actions 里 `bench` 任务的 Summary。
+
+### 内存（AArch64，RSS，客户端 / 服务端）
+
+| 场景 | ss-zig | ss-rust |
+|--|--|--|
+| 空闲 | 0.9 / 0.9 MB | 5.7 / 5.0 MB |
+| 吞吐压测峰值 | 4.0 / 3.6 MB | 8.4 / 7.3 MB |
+| 200 条并发连接 | 1.4 / 1.4 MB | 15.6 / 18.4 MB |
+
+### 加密微基准（16 KiB）
+
+| | x86_64（EPYC 9V74） | AArch64（Neoverse V2） |
+|--|--|--|
+| AES-128-GCM（std → 本项目） | 1134 → 7427 MB/s | — → 4162 MB/s |
+| ChaCha20-Poly1305（std → 本项目） | 803 → 2874 MB/s | 467 → 1137 MB/s |
+
+性能工作的进展、放弃过的尝试和剩余工作见 `PERF_TODO.md`。
