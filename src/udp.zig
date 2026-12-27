@@ -27,12 +27,13 @@ pub const send_buf_len = recv_buf_len + max_overhead;
 pub const SendState = struct {
     sid: [8]u8 = @splat(0),
     pid: u64 = 0,
-    subkey: [cipher.max_key_len]u8 = @splat(0),
+    /// 2022 AES：会话子密钥的 AEAD 上下文（轮密钥/GHASH 幂只算一次）。
+    aead: cipher.Aead = undefined,
 
     pub fn init(cfg: *const Config) SendState {
         var s: SendState = .{};
         rt.randomBytes(&s.sid);
-        if (cfg.method.is2022()) s.subkey = cfg.deriveSubkey(&s.sid);
+        if (cfg.method.is2022()) s.aead = cfg.sessionAead(&s.sid);
         return s;
     }
 };
@@ -45,24 +46,6 @@ pub const Opened = struct {
     addr: Addr = .{},
     payload: []u8 = &.{},
 };
-
-fn blockEncrypt(cfg: *const Config, blk: *[16]u8) void {
-    const src = blk.*;
-    switch (cfg.method) {
-        .blake3_aes_128_gcm => Aes128.initEnc(cfg.key[0..16].*).encrypt(blk, &src),
-        .blake3_aes_256_gcm => Aes256.initEnc(cfg.key).encrypt(blk, &src),
-        else => unreachable,
-    }
-}
-
-fn blockDecrypt(cfg: *const Config, blk: *[16]u8) void {
-    const src = blk.*;
-    switch (cfg.method) {
-        .blake3_aes_128_gcm => Aes128.initDec(cfg.key[0..16].*).decrypt(blk, &src),
-        .blake3_aes_256_gcm => Aes256.initDec(cfg.key).decrypt(blk, &src),
-        else => unreachable,
-    }
-}
 
 /// 编码一个 UDP 包。typ=0 客户端→服务端；typ=1 服务端→客户端（附 csid）。
 /// 经典方法忽略 st/typ/csid。
@@ -106,8 +89,8 @@ pub fn seal(cfg: *const Config, out: []u8, st: ?*SendState, typ: u8, csid: [8]u8
         cipher.XChaCha20Poly1305.encrypt(out[24..n], out[n..][0..tag_len], out[24..n], &.{}, nonce, cfg.key);
     } else {
         const nonce = out[4..16].*;
-        cipher.sealWith(m.kind(), &s.subkey, nonce, out[16..n], out[n..][0..tag_len]);
-        blockEncrypt(cfg, out[0..16]);
+        s.aead.sealAt(out[16..n], out[n..][0..tag_len], nonce);
+        cfg.hdrEncrypt(out[0..16]);
     }
     return out[0 .. n + tag_len];
 }
@@ -161,14 +144,14 @@ pub const SepHeader = struct { sid: [8]u8, pid: u64 };
 /// 2022 AES：原地解密独立头。
 pub fn openHeaderAes(cfg: *const Config, pkt: []u8) !SepHeader {
     if (pkt.len < 16 + tag_len + 11) return error.ShortPacket;
-    blockDecrypt(cfg, pkt[0..16]);
+    cfg.hdrDecrypt(pkt[0..16]);
     return .{ .sid = pkt[0..8].*, .pid = std.mem.readInt(u64, pkt[8..16], .big) };
 }
 
 /// 2022 AES：用会话子密钥解密包体（独立头已被 openHeaderAes 解密）。
-pub fn openBodyAes(cfg: *const Config, pkt: []u8, subkey: *const [cipher.max_key_len]u8) !Opened {
+pub fn openBodyAes(pkt: []u8, aead: *const cipher.Aead) !Opened {
     const body = pkt[16 .. pkt.len - tag_len];
-    try cipher.openWith(cfg.method.kind(), subkey, pkt[4..16].*, body, pkt[pkt.len - tag_len ..][0..tag_len].*);
+    try aead.openAt(body, pkt[pkt.len - tag_len ..][0..tag_len].*, pkt[4..16].*);
     var o: Opened = .{ .sid = pkt[0..8].*, .pid = std.mem.readInt(u64, pkt[8..16], .big) };
     try parseMain(body, &o);
     return o;
@@ -243,7 +226,7 @@ test "window" {
 /// 收到的任意 UDP 包按方法解开（客户端用：服务端会话密钥按需派生）。
 pub const RecvKeyCache = struct {
     sid: [8]u8 = @splat(0),
-    key: [cipher.max_key_len]u8 = @splat(0),
+    aead: cipher.Aead = undefined,
     valid: bool = false,
 };
 
@@ -253,12 +236,12 @@ pub fn openAny(cfg: *const Config, pkt: []u8, cache: *RecvKeyCache) !Opened {
     if (m == .blake3_chacha20_poly1305) return openChacha(cfg, pkt);
     const h = try openHeaderAes(cfg, pkt);
     if (!cache.valid or !std.mem.eql(u8, &cache.sid, &h.sid)) {
-        const k = cfg.deriveSubkey(&h.sid);
-        const o = try openBodyAes(cfg, pkt, &k);
-        cache.* = .{ .sid = h.sid, .key = k, .valid = true };
+        const a = cfg.sessionAead(&h.sid);
+        const o = try openBodyAes(pkt, &a);
+        cache.* = .{ .sid = h.sid, .aead = a, .valid = true };
         return o;
     }
-    return openBodyAes(cfg, pkt, &cache.key);
+    return openBodyAes(pkt, &cache.aead);
 }
 
 test "udp codec roundtrip" {
@@ -340,7 +323,7 @@ const Entry = struct {
     last: std.atomic.Value(i64),
     // 2022
     csid: [8]u8 = @splat(0),
-    recv_key: [cipher.max_key_len]u8 = @splat(0),
+    recv_aead: cipher.Aead = undefined,
     window: Window = .{},
     send: SendState = .{},
 };
@@ -389,7 +372,7 @@ fn handlePacket(from: net.IpAddress, pkt: []u8) !void {
     const m = cfg.method;
     var key: Key = @splat(0);
     var o: Opened = undefined;
-    var subkey: [cipher.max_key_len]u8 = @splat(0);
+    var aead: cipher.Aead = undefined;
     if (!m.is2022()) {
         o = try openClassic(cfg, pkt);
         key = addrKey(from);
@@ -404,12 +387,12 @@ fn handlePacket(from: net.IpAddress, pkt: []u8) !void {
             server.mutex.lockUncancelable(rt.io);
             defer server.mutex.unlock(rt.io);
             if (server.map.get(key)) |e| {
-                subkey = e.recv_key;
+                aead = e.recv_aead;
                 cached = true;
             }
         }
-        if (!cached) subkey = cfg.deriveSubkey(&h.sid);
-        o = try openBodyAes(cfg, pkt, &subkey);
+        if (!cached) aead = cfg.sessionAead(&h.sid);
+        o = try openBodyAes(pkt, &aead);
     }
     if (m.is2022() and o.typ != tcp.type_client) return error.BadHeaderType;
 
@@ -429,7 +412,7 @@ fn handlePacket(from: net.IpAddress, pkt: []u8) !void {
         errdefer ne.out.close();
         if (m.is2022()) {
             ne.csid = o.sid;
-            ne.recv_key = subkey;
+            if (m != .blake3_chacha20_poly1305) ne.recv_aead = aead;
             ne.send = SendState.init(cfg);
         }
         try server.map.put(rt.gpa, key, ne);

@@ -27,7 +27,7 @@ pub fn main(init: std.process.Init) !void {
     const Cha = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
     const Ghash = std.crypto.onetimeauth.Ghash;
     std.debug.print("aes hw: {}\n", .{std.crypto.core.aes.has_hardware_support});
-    for ([_]usize{ 16384, 65535 }) |size| {
+    for ([_]usize{ 1400, 16384, 65535 }) |size| {
         const iters = total / size;
         const d = buf[0..size];
         var t0 = nowNs();
@@ -55,6 +55,10 @@ pub fn main(init: std.process.Init) !void {
         t0 = nowNs();
         for (0..iters) |_| Cha.encrypt(d, &tag, d, &.{}, nonce, key);
         report("std ChaCha20Poly1305", size, iters * size, nowNs() - t0);
+
+        t0 = nowNs();
+        for (0..iters) |_| ss.fast_chacha.ChaCha20Poly1305.encrypt(d, &tag, d, &.{}, nonce, key);
+        report("fast ChaCha20Poly1305", size, iters * size, nowNs() - t0);
 
         const aes = std.crypto.core.aes.Aes128.initEnc(key[0..16].*);
         var j: [16]u8 = @splat(0);

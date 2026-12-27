@@ -1,0 +1,636 @@
+//! ChaCha20-Poly1305 (RFC 8439) / XChaCha20-Poly1305 fast path.
+//!
+//! Drop-in replacement for `std.crypto.aead.chacha_poly.{ChaCha20Poly1305,
+//! XChaCha20Poly1305}` (same `encrypt`/`decrypt` signatures, bit-identical
+//! output).
+//!
+//! Why: std's ChaCha20 keeps one block per row of vectors and spends most of
+//! its time on lane rotations (`@shuffle`) between the column and diagonal
+//! rounds; on Neoverse V2 it runs at ~0.69 GB/s. Here the state is laid out
+//! "vertically": each of the 16 state words is a vector whose lanes belong to
+//! N independent blocks, so a double round is pure add/xor/rotate with no
+//! shuffles at all, and the N blocks are transposed back only once at the end.
+//! N is 8 on AArch64 (two NEON registers per word, enough ILP for 4 SIMD pipes)
+//! and with AVX2, 16 with AVX-512, 4 elsewhere.
+//!
+//! Poly1305 processes four blocks per reduction (Horner with r^4, r^3, r^2, r
+//! in radix 2^44) which breaks the multiply/carry dependency chain of the
+//! one-block-at-a-time loop.
+const std = @import("std");
+const builtin = @import("builtin");
+const mem = std.mem;
+const crypto = std.crypto;
+
+const native_le = builtin.cpu.arch.endian() == .little;
+
+/// Blocks computed per batch.
+pub const lanes: comptime_int = blk: {
+    if (builtin.cpu.arch == .x86_64) {
+        if (builtin.cpu.has(.x86, .avx512f)) break :blk 16;
+        if (builtin.cpu.has(.x86, .avx2)) break :blk 8;
+        break :blk 4;
+    }
+    if (builtin.cpu.arch == .aarch64) break :blk 8;
+    break :blk 4;
+};
+
+const sigma = [4]u32{ 0x61707865, 0x3320646e, 0x79622d32, 0x6b206574 };
+
+fn Core(comptime N: comptime_int) type {
+    return struct {
+        const L = @Vector(N, u32);
+        const V4 = @Vector(4, u32);
+        const B16 = @Vector(16, u8);
+
+        const LB = @Vector(N * 4, u8);
+
+        /// Byte-granular rotations as byte shuffles (NEON tbl / rev32, x86 pshufb).
+        fn byteRotMask(comptime r: usize) [N * 4]i32 {
+            var m: [N * 4]i32 = undefined;
+            for (0..N) |w| for (0..4) |b| {
+                m[w * 4 + b] = @intCast(w * 4 + (b + 4 - r / 8) % 4);
+            };
+            return m;
+        }
+
+        inline fn rotl(x: L, comptime r: u5) L {
+            if (r == 8 or r == 16) {
+                const bytes: LB = @bitCast(x);
+                return @bitCast(@shuffle(u8, bytes, undefined, byteRotMask(r)));
+            }
+            if (comptime builtin.cpu.arch == .aarch64 and builtin.zig_backend == .stage2_llvm and N % 4 == 0) {
+                // ushr + sli (2-cycle ops) instead of LLVM's shl + usra (usra is a
+                // 4-cycle accumulate op on Neoverse): shorter rotate latency.
+                var out: L = undefined;
+                inline for (0..N / 4) |g| {
+                    const v = lane4(x, g);
+                    const o = asm (
+                        \\ ushr %[o].4s, %[v].4s, %[rr]
+                        \\ sli  %[o].4s, %[v].4s, %[rl]
+                        : [o] "=&w" (-> V4),
+                        : [v] "w" (v),
+                          [rr] "i" (32 - @as(u32, r)),
+                          [rl] "i" (@as(u32, r)),
+                    );
+                    inline for (0..4) |k| out[g * 4 + k] = o[k];
+                }
+                return out;
+            }
+            return (x << @splat(r)) | (x >> @splat(@as(u5, @intCast(32 - @as(u6, r)))));
+        }
+
+        inline fn qr(x: *[16]L, comptime a: usize, comptime b: usize, comptime c: usize, comptime d: usize) void {
+            x[a] +%= x[b];
+            x[d] = rotl(x[d] ^ x[a], 16);
+            x[c] +%= x[d];
+            x[b] = rotl(x[b] ^ x[c], 12);
+            x[a] +%= x[b];
+            x[d] = rotl(x[d] ^ x[a], 8);
+            x[c] +%= x[d];
+            x[b] = rotl(x[b] ^ x[c], 7);
+        }
+
+        inline fn lane4(v: L, comptime g: usize) V4 {
+            return @shuffle(u32, v, undefined, [4]i32{ g * 4, g * 4 + 1, g * 4 + 2, g * 4 + 3 });
+        }
+
+        /// N keystream blocks starting at block counter `ctr`, XORed from src into dst
+        /// (64*N bytes; dst may equal src or start before it). With `mac`, the 64*N
+        /// bytes at `mdata` are absorbed into Poly1305 while the rounds run, so the
+        /// scalar multiplies overlap with the vector work ("stitching"). `mdata`
+        /// is read before anything is written to dst.
+        fn xorBlocks(key: *const [8]u32, nonce: *const [3]u32, ctr: u32, dst: [*]u8, src: [*]const u8, mac: ?*Poly1305, mdata: [*]const u8) void {
+            var cv: L = undefined;
+            inline for (0..N) |i| cv[i] = ctr +% @as(u32, i);
+            var x: [16]L = undefined;
+            inline for (0..4) |i| x[i] = @splat(sigma[i]);
+            inline for (0..8) |i| x[4 + i] = @splat(key[i]);
+            x[12] = cv;
+            inline for (0..3) |i| x[13 + i] = @splat(nonce[i]);
+            @setEvalBranchQuota(100000);
+            if (mac) |p| {
+                var h = p.h;
+                var g: usize = 0;
+                for (0..10) |r| {
+                    doubleRound(&x);
+                    const gend = (r + 1) * N / 10;
+                    while (g < gend) : (g += 1) h = p.group(h, mdata[g * 64 ..][0..64]);
+                }
+                p.h = h;
+            } else {
+                for (0..10) |_| doubleRound(&x);
+            }
+            // Re-read the inputs instead of keeping 16 more vectors live across
+            // the rounds (avoids spills when N = 8 fills all 32 NEON registers).
+            const vk: *volatile const [8]u32 = @ptrCast(key);
+            const vn: *volatile const [3]u32 = @ptrCast(nonce);
+            inline for (0..4) |i| x[i] +%= @as(L, @splat(sigma[i]));
+            inline for (0..8) |i| x[4 + i] +%= @as(L, @splat(vk[i]));
+            x[12] +%= cv;
+            inline for (0..3) |i| x[13 + i] +%= @as(L, @splat(vn[i]));
+            // Transpose: block b's 16-byte row q = words 4q..4q+3, lane b.
+            // Output goes out in ascending address order (safe for dst < src overlap).
+            inline for (0..N / 4) |g| {
+                var rows: [4][4]V4 = undefined; // [q][j]
+                inline for (0..4) |q| {
+                    const a = lane4(x[4 * q + 0], g);
+                    const b = lane4(x[4 * q + 1], g);
+                    const c = lane4(x[4 * q + 2], g);
+                    const d = lane4(x[4 * q + 3], g);
+                    const ab0 = @shuffle(u32, a, b, [4]i32{ 0, -1, 1, -2 });
+                    const ab1 = @shuffle(u32, a, b, [4]i32{ 2, -3, 3, -4 });
+                    const cd0 = @shuffle(u32, c, d, [4]i32{ 0, -1, 1, -2 });
+                    const cd1 = @shuffle(u32, c, d, [4]i32{ 2, -3, 3, -4 });
+                    rows[q] = .{
+                        @shuffle(u32, ab0, cd0, [4]i32{ 0, 1, -1, -2 }),
+                        @shuffle(u32, ab0, cd0, [4]i32{ 2, 3, -3, -4 }),
+                        @shuffle(u32, ab1, cd1, [4]i32{ 0, 1, -1, -2 }),
+                        @shuffle(u32, ab1, cd1, [4]i32{ 2, 3, -3, -4 }),
+                    };
+                }
+                inline for (0..4) |j| {
+                    inline for (0..4) |q| {
+                        const off = (g * 4 + j) * 64 + q * 16;
+                        const in: B16 = src[off..][0..16].*;
+                        dst[off..][0..16].* = in ^ @as(B16, @bitCast(rows[q][j]));
+                    }
+                }
+            }
+        }
+
+        inline fn doubleRound(x: *[16]L) void {
+            qr(x, 0, 4, 8, 12);
+            qr(x, 1, 5, 9, 13);
+            qr(x, 2, 6, 10, 14);
+            qr(x, 3, 7, 11, 15);
+            qr(x, 0, 5, 10, 15);
+            qr(x, 1, 6, 11, 12);
+            qr(x, 2, 7, 8, 13);
+            qr(x, 3, 4, 9, 14);
+        }
+    };
+}
+
+const Wide = Core(lanes);
+const Narrow = Core(4);
+
+fn keyWords(key: *const [32]u8) [8]u32 {
+    var k: [8]u32 = undefined;
+    inline for (0..8) |i| k[i] = mem.readInt(u32, key[i * 4 ..][0..4], .little);
+    return k;
+}
+
+fn nonceWords(n: *const [12]u8) [3]u32 {
+    var w: [3]u32 = undefined;
+    inline for (0..3) |i| w[i] = mem.readInt(u32, n[i * 4 ..][0..4], .little);
+    return w;
+}
+
+const wide_bytes = 64 * lanes;
+
+/// ChaCha20 (IETF, 32-bit counter) XOR. dst may equal src or start before it.
+pub fn chacha20Xor(dst: []u8, src: []const u8, counter: u32, key: *const [8]u32, nonce: *const [3]u32) void {
+    std.debug.assert(dst.len == src.len);
+    var ctr = counter;
+    var i: usize = 0;
+    while (i + wide_bytes <= src.len) : (i += wide_bytes) {
+        Wide.xorBlocks(key, nonce, ctr, dst.ptr + i, src.ptr + i, null, undefined);
+        ctr +%= lanes;
+    }
+    xorTail(dst[i..], src[i..], ctr, key, nonce);
+}
+
+/// < wide_bytes remaining.
+fn xorTail(dst: []u8, src: []const u8, counter: u32, key: *const [8]u32, nonce: *const [3]u32) void {
+    var ctr = counter;
+    var i: usize = 0;
+    if (lanes > 4) {
+        while (i + 256 <= src.len) : (i += 256) {
+            Narrow.xorBlocks(key, nonce, ctr, dst.ptr + i, src.ptr + i, null, undefined);
+            ctr +%= 4;
+        }
+    }
+    if (i < src.len) {
+        var tmp: [256]u8 = undefined;
+        const n = src.len - i;
+        @memcpy(tmp[0..n], src[i..]);
+        Narrow.xorBlocks(key, nonce, ctr, &tmp, &tmp, null, undefined);
+        @memcpy(dst[i..], tmp[0..n]);
+    }
+}
+
+/// HChaCha20 (XChaCha subkey derivation).
+pub fn hchacha20(key: [32]u8, n16: [16]u8) [32]u8 {
+    var x: [16]u32 = undefined;
+    x[0..4].* = sigma;
+    x[4..12].* = keyWords(&key);
+    inline for (0..4) |i| x[12 + i] = mem.readInt(u32, n16[i * 4 ..][0..4], .little);
+    const S = struct {
+        inline fn qr(s: *[16]u32, a: usize, b: usize, c: usize, d: usize) void {
+            s[a] +%= s[b];
+            s[d] = std.math.rotl(u32, s[d] ^ s[a], 16);
+            s[c] +%= s[d];
+            s[b] = std.math.rotl(u32, s[b] ^ s[c], 12);
+            s[a] +%= s[b];
+            s[d] = std.math.rotl(u32, s[d] ^ s[a], 8);
+            s[c] +%= s[d];
+            s[b] = std.math.rotl(u32, s[b] ^ s[c], 7);
+        }
+    };
+    for (0..10) |_| {
+        S.qr(&x, 0, 4, 8, 12);
+        S.qr(&x, 1, 5, 9, 13);
+        S.qr(&x, 2, 6, 10, 14);
+        S.qr(&x, 3, 7, 11, 15);
+        S.qr(&x, 0, 5, 10, 15);
+        S.qr(&x, 1, 6, 11, 12);
+        S.qr(&x, 2, 7, 8, 13);
+        S.qr(&x, 3, 4, 9, 14);
+    }
+    var out: [32]u8 = undefined;
+    inline for (0..4) |i| mem.writeInt(u32, out[i * 4 ..][0..4], x[i], .little);
+    inline for (0..4) |i| mem.writeInt(u32, out[16 + i * 4 ..][0..4], x[12 + i], .little);
+    return out;
+}
+
+// ------------------------------------------------------------------ Poly1305
+
+/// Radix 2^44 Poly1305 (limbs 44/44/42), 4 blocks per reduction.
+pub const Poly1305 = struct {
+    const mask44: u64 = (1 << 44) - 1;
+    const mask42: u64 = (1 << 42) - 1;
+
+    /// r^1..r^4, each 3 limbs, and 20*limb (for the wrap-around terms).
+    r: [4][3]u64,
+    s: [4][3]u64,
+    h: [3]u64 = .{ 0, 0, 0 },
+    pad: [2]u64,
+    buf: [16]u8 = undefined,
+    leftover: usize = 0,
+
+    fn mul(a: [3]u64, b: [3]u64, bs: [3]u64) [3]u64 {
+        const d0 = @as(u128, a[0]) * b[0] + @as(u128, a[1]) * bs[2] + @as(u128, a[2]) * bs[1];
+        const d1 = @as(u128, a[0]) * b[1] + @as(u128, a[1]) * b[0] + @as(u128, a[2]) * bs[2];
+        const d2 = @as(u128, a[0]) * b[2] + @as(u128, a[1]) * b[1] + @as(u128, a[2]) * b[0];
+        return carry(d0, d1, d2);
+    }
+
+    inline fn carry(d0_: u128, d1_: u128, d2_: u128) [3]u64 {
+        var d1 = d1_;
+        var d2 = d2_;
+        var c: u64 = @intCast(d0_ >> 44);
+        var h0: u64 = @as(u64, @truncate(d0_)) & mask44;
+        d1 += c;
+        c = @intCast(d1 >> 44);
+        const h1: u64 = @as(u64, @truncate(d1)) & mask44;
+        d2 += c;
+        c = @intCast(d2 >> 42);
+        var h2: u64 = @as(u64, @truncate(d2)) & mask42;
+        h0 += c * 5;
+        c = h0 >> 44;
+        h0 &= mask44;
+        // h1 may exceed 44 bits by one carry; that is fine for the next multiply.
+        _ = &h2;
+        return .{ h0, h1 + c, h2 };
+    }
+
+    fn sOf(r: [3]u64) [3]u64 {
+        // Wrap-around: 2^130 = 5 mod p; limb1*limb2 lands at 2^132 = 2^130*4 -> *20,
+        // limb2*limb2 at 2^176 = 2^132*2^44 -> also *20 (in limb 1 position).
+        return .{ r[0] * 20, r[1] * 20, r[2] * 20 };
+    }
+
+    pub fn init(key: *const [32]u8) Poly1305 {
+        const t0 = mem.readInt(u64, key[0..8], .little);
+        const t1 = mem.readInt(u64, key[8..16], .little);
+        const r0 = t0 & 0xffc0fffffff;
+        const r1 = ((t0 >> 44) | (t1 << 20)) & 0xfffffc0ffff;
+        const r2 = (t1 >> 24) & 0x00ffffffc0f;
+        var p: Poly1305 = .{
+            .r = undefined,
+            .s = undefined,
+            .pad = .{ mem.readInt(u64, key[16..24], .little), mem.readInt(u64, key[24..32], .little) },
+        };
+        p.r[0] = .{ r0, r1, r2 };
+        p.s[0] = sOf(p.r[0]);
+        for (1..4) |i| {
+            p.r[i] = mul(p.r[i - 1], p.r[0], p.s[0]);
+            p.s[i] = sOf(p.r[i]);
+        }
+        return p;
+    }
+
+    inline fn load(m: *const [16]u8, hibit: u64) [3]u64 {
+        const t0 = mem.readInt(u64, m[0..8], .little);
+        const t1 = mem.readInt(u64, m[8..16], .little);
+        return .{ t0 & mask44, ((t0 >> 44) | (t1 << 20)) & mask44, ((t1 >> 24) & mask42) | (hibit << 40) };
+    }
+
+    inline fn macc(d: *[3]u128, a: [3]u64, b: [3]u64, bs: [3]u64) void {
+        d[0] += @as(u128, a[0]) * b[0] + @as(u128, a[1]) * bs[2] + @as(u128, a[2]) * bs[1];
+        d[1] += @as(u128, a[0]) * b[1] + @as(u128, a[1]) * b[0] + @as(u128, a[2]) * bs[2];
+        d[2] += @as(u128, a[0]) * b[2] + @as(u128, a[1]) * b[1] + @as(u128, a[2]) * b[0];
+    }
+
+    /// h' = (h + m0) r^4 + m1 r^3 + m2 r^2 + m3 r (four full blocks).
+    inline fn group(p: *const Poly1305, h: [3]u64, m: *const [64]u8) [3]u64 {
+        var x0 = load(m[0..16], 1);
+        x0[0] += h[0];
+        x0[1] += h[1];
+        x0[2] += h[2];
+        var d: [3]u128 = .{ 0, 0, 0 };
+        macc(&d, x0, p.r[3], p.s[3]);
+        macc(&d, load(m[16..32], 1), p.r[2], p.s[2]);
+        macc(&d, load(m[32..48], 1), p.r[1], p.s[1]);
+        macc(&d, load(m[48..64], 1), p.r[0], p.s[0]);
+        return carry(d[0], d[1], d[2]);
+    }
+
+    fn blocks(p: *Poly1305, m: []const u8, hibit: u64) void {
+        var h = p.h;
+        var i: usize = 0;
+        while (i + 64 <= m.len) : (i += 64) {
+            var x0 = load(m[i..][0..16], hibit);
+            x0[0] += h[0];
+            x0[1] += h[1];
+            x0[2] += h[2];
+            var d: [3]u128 = .{ 0, 0, 0 };
+            macc(&d, x0, p.r[3], p.s[3]);
+            macc(&d, load(m[i + 16 ..][0..16], hibit), p.r[2], p.s[2]);
+            macc(&d, load(m[i + 32 ..][0..16], hibit), p.r[1], p.s[1]);
+            macc(&d, load(m[i + 48 ..][0..16], hibit), p.r[0], p.s[0]);
+            h = carry(d[0], d[1], d[2]);
+        }
+        while (i + 16 <= m.len) : (i += 16) {
+            var x = load(m[i..][0..16], hibit);
+            x[0] += h[0];
+            x[1] += h[1];
+            x[2] += h[2];
+            h = mul(x, p.r[0], p.s[0]);
+        }
+        p.h = h;
+    }
+
+    pub fn update(p: *Poly1305, m_: []const u8) void {
+        var m = m_;
+        if (p.leftover > 0) {
+            const want = @min(16 - p.leftover, m.len);
+            @memcpy(p.buf[p.leftover..][0..want], m[0..want]);
+            p.leftover += want;
+            m = m[want..];
+            if (p.leftover < 16) return;
+            p.blocks(&p.buf, 1);
+            p.leftover = 0;
+        }
+        const full = m.len & ~@as(usize, 15);
+        if (full > 0) p.blocks(m[0..full], 1);
+        const rest = m.len - full;
+        if (rest > 0) {
+            @memcpy(p.buf[0..rest], m[full..]);
+            p.leftover = rest;
+        }
+    }
+
+    /// Zero-pad to a 16-byte boundary (AEAD construction).
+    pub fn pad16(p: *Poly1305) void {
+        if (p.leftover == 0) return;
+        @memset(p.buf[p.leftover..], 0);
+        p.blocks(&p.buf, 1);
+        p.leftover = 0;
+    }
+
+    pub fn final(p: *Poly1305, out: *[16]u8) void {
+        if (p.leftover > 0) {
+            p.buf[p.leftover] = 1;
+            @memset(p.buf[p.leftover + 1 ..], 0);
+            p.blocks(&p.buf, 0);
+        }
+        var h0 = p.h[0];
+        var h1 = p.h[1];
+        var h2 = p.h[2];
+        // full carry
+        var c = h1 >> 44;
+        h1 &= mask44;
+        h2 += c;
+        c = h2 >> 42;
+        h2 &= mask42;
+        h0 += c * 5;
+        c = h0 >> 44;
+        h0 &= mask44;
+        h1 += c;
+        c = h1 >> 44;
+        h1 &= mask44;
+        h2 += c;
+        c = h2 >> 42;
+        h2 &= mask42;
+        h0 += c * 5;
+        c = h0 >> 44;
+        h0 &= mask44;
+        h1 += c;
+        // g = h + 5 - 2^130
+        var g0 = h0 + 5;
+        c = g0 >> 44;
+        g0 &= mask44;
+        var g1 = h1 + c;
+        c = g1 >> 44;
+        g1 &= mask44;
+        const g2 = h2 +% c -% (@as(u64, 1) << 42);
+        // select h if h < p, else g
+        const sel = (g2 >> 63) -% 1; // all ones if g2 did not underflow
+        h0 = (h0 & ~sel) | (g0 & sel);
+        h1 = (h1 & ~sel) | (g1 & sel);
+        h2 = (h2 & ~sel) | (g2 & sel & mask42);
+        // h = h + pad (mod 2^128)
+        const lo: u64 = h0 | (h1 << 44);
+        const hi: u64 = (h1 >> 20) | (h2 << 24);
+        const a = @addWithOverflow(lo, p.pad[0]);
+        const b = hi +% p.pad[1] +% a[1];
+        mem.writeInt(u64, out[0..8], a[0], .little);
+        mem.writeInt(u64, out[8..16], b, .little);
+        crypto.secureZero(u8, mem.asBytes(p));
+    }
+};
+
+// ------------------------------------------------------------------ AEAD
+
+fn macTail(mac: *Poly1305, ad_len: usize, m_len: usize, tag: *[16]u8) void {
+    mac.pad16();
+    var lens: [16]u8 = undefined;
+    mem.writeInt(u64, lens[0..8], ad_len, .little);
+    mem.writeInt(u64, lens[8..16], m_len, .little);
+    mac.update(&lens);
+    mac.final(tag);
+}
+
+pub const ChaCha20Poly1305 = if (native_le) struct {
+    pub const tag_length = 16;
+    pub const nonce_length = 12;
+    pub const key_length = 32;
+
+    pub fn encrypt(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8, k: [key_length]u8) void {
+        std.debug.assert(c.len == m.len);
+        const kw = keyWords(&k);
+        const nw = nonceWords(&npub);
+        // Blocks 0..3 in one go: block 0 is the Poly1305 key, 1..3 cover the
+        // first 192 bytes (a whole small packet needs just this one batch).
+        var first: [256]u8 = @splat(0);
+        Narrow.xorBlocks(&kw, &nw, 0, &first, &first, null, undefined);
+        var mac = Poly1305.init(first[0..32]);
+        mac.update(ad);
+        mac.pad16();
+        const n0 = @min(m.len, 192);
+        for (c[0..n0], m[0..n0], first[64..][0..n0]) |*o, x, y| o.* = x ^ y;
+        crypto.secureZero(u8, &first);
+        mac.update(c[0..n0]);
+        // Stitched: MAC ciphertext chunk k-1 while chunk k's keystream is computed.
+        var ctr: u32 = 4;
+        var i: usize = n0;
+        if (m.len - i >= wide_bytes) {
+            Wide.xorBlocks(&kw, &nw, ctr, c.ptr + i, m.ptr + i, null, undefined);
+            ctr +%= lanes;
+            i += wide_bytes;
+            while (i + wide_bytes <= m.len) : (i += wide_bytes) {
+                Wide.xorBlocks(&kw, &nw, ctr, c.ptr + i, m.ptr + i, &mac, c.ptr + i - wide_bytes);
+                ctr +%= lanes;
+            }
+            mac.update(c[i - wide_bytes .. i]);
+        }
+        xorTail(c[i..], m[i..], ctr, &kw, &nw);
+        mac.update(c[i..]);
+        macTail(&mac, ad.len, m.len, tag);
+    }
+
+    pub fn decrypt(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8, k: [key_length]u8) crypto.errors.AuthenticationError!void {
+        std.debug.assert(c.len == m.len);
+        const kw = keyWords(&k);
+        const nw = nonceWords(&npub);
+        var first: [256]u8 = @splat(0);
+        Narrow.xorBlocks(&kw, &nw, 0, &first, &first, null, undefined);
+        var mac = Poly1305.init(first[0..32]);
+        mac.update(ad);
+        mac.pad16();
+        const n0 = @min(c.len, 192);
+        mac.update(c[0..n0]);
+        for (m[0..n0], c[0..n0], first[64..][0..n0]) |*o, x, y| o.* = x ^ y;
+        crypto.secureZero(u8, &first);
+        // Stitched: MAC each ciphertext chunk while its keystream is computed,
+        // then XOR. Unverified plaintext is wiped on failure.
+        var ctr: u32 = 4;
+        var i: usize = n0;
+        while (i + wide_bytes <= c.len) : (i += wide_bytes) {
+            Wide.xorBlocks(&kw, &nw, ctr, m.ptr + i, c.ptr + i, &mac, c.ptr + i);
+            ctr +%= lanes;
+        }
+        mac.update(c[i..]);
+        var computed: [16]u8 = undefined;
+        macTail(&mac, ad.len, c.len, &computed);
+        const ok = crypto.timing_safe.eql([16]u8, computed, tag);
+        crypto.secureZero(u8, &computed);
+        if (!ok) {
+            crypto.secureZero(u8, m);
+            return error.AuthenticationFailed;
+        }
+        xorTail(m[i..], c[i..], ctr, &kw, &nw);
+    }
+} else crypto.aead.chacha_poly.ChaCha20Poly1305;
+
+pub const XChaCha20Poly1305 = if (native_le) struct {
+    pub const tag_length = 16;
+    pub const nonce_length = 24;
+    pub const key_length = 32;
+
+    fn sub(npub: [24]u8, k: [32]u8) struct { [32]u8, [12]u8 } {
+        var n: [12]u8 = @splat(0);
+        n[4..12].* = npub[16..24].*;
+        return .{ hchacha20(k, npub[0..16].*), n };
+    }
+
+    pub fn encrypt(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8, k: [key_length]u8) void {
+        var s = sub(npub, k);
+        defer crypto.secureZero(u8, &s[0]);
+        ChaCha20Poly1305.encrypt(c, tag, m, ad, s[1], s[0]);
+    }
+
+    pub fn decrypt(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8, k: [key_length]u8) crypto.errors.AuthenticationError!void {
+        var s = sub(npub, k);
+        defer crypto.secureZero(u8, &s[0]);
+        return ChaCha20Poly1305.decrypt(m, c, tag, ad, s[1], s[0]);
+    }
+} else crypto.aead.chacha_poly.XChaCha20Poly1305;
+
+// ------------------------------------------------------------------ tests
+
+test "fast chacha20poly1305 matches std" {
+    const S = crypto.aead.chacha_poly.ChaCha20Poly1305;
+    const SX = crypto.aead.chacha_poly.XChaCha20Poly1305;
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    var m: [5000]u8 = undefined;
+    var c1: [5000]u8 = undefined;
+    var c2: [5000]u8 = undefined;
+    var back: [5000]u8 = undefined;
+    const lens = [_]usize{ 0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 255, 256, 257, 511, 512, 513, 767, 1000, 1023, 1024, 1025, 1400, 1536, 2048, 4095, 4096, 4097, 5000 };
+    for (lens) |len| {
+        for ([_]usize{ 0, 1, 13, 16, 40 }) |adl| {
+            var key: [32]u8 = undefined;
+            var nonce: [12]u8 = undefined;
+            var xn: [24]u8 = undefined;
+            var ad: [40]u8 = undefined;
+            r.bytes(&key);
+            r.bytes(&nonce);
+            r.bytes(&xn);
+            r.bytes(&ad);
+            r.bytes(m[0..len]);
+            var t1: [16]u8 = undefined;
+            var t2: [16]u8 = undefined;
+            ChaCha20Poly1305.encrypt(c1[0..len], &t1, m[0..len], ad[0..adl], nonce, key);
+            S.encrypt(c2[0..len], &t2, m[0..len], ad[0..adl], nonce, key);
+            try std.testing.expectEqualSlices(u8, c2[0..len], c1[0..len]);
+            try std.testing.expectEqualSlices(u8, &t2, &t1);
+            try ChaCha20Poly1305.decrypt(back[0..len], c1[0..len], t1, ad[0..adl], nonce, key);
+            try std.testing.expectEqualSlices(u8, m[0..len], back[0..len]);
+            // in place
+            @memcpy(back[0..len], c1[0..len]);
+            try ChaCha20Poly1305.decrypt(back[0..len], back[0..len], t1, ad[0..adl], nonce, key);
+            try std.testing.expectEqualSlices(u8, m[0..len], back[0..len]);
+            var ov: [5000 + 5]u8 = undefined;
+            @memcpy(ov[5..][0..len], c1[0..len]);
+            try ChaCha20Poly1305.decrypt(ov[0..len], ov[5..][0..len], t1, ad[0..adl], nonce, key);
+            try std.testing.expectEqualSlices(u8, m[0..len], ov[0..len]);
+            t1[5] ^= 0x10;
+            try std.testing.expectError(error.AuthenticationFailed, ChaCha20Poly1305.decrypt(back[0..len], c1[0..len], t1, ad[0..adl], nonce, key));
+
+            XChaCha20Poly1305.encrypt(c1[0..len], &t1, m[0..len], ad[0..adl], xn, key);
+            SX.encrypt(c2[0..len], &t2, m[0..len], ad[0..adl], xn, key);
+            try std.testing.expectEqualSlices(u8, c2[0..len], c1[0..len]);
+            try std.testing.expectEqualSlices(u8, &t2, &t1);
+            try XChaCha20Poly1305.decrypt(back[0..len], c1[0..len], t1, ad[0..adl], xn, key);
+            try std.testing.expectEqualSlices(u8, m[0..len], back[0..len]);
+        }
+    }
+}
+
+test "poly1305 matches std (incremental, edge values)" {
+    var prng = std.Random.DefaultPrng.init(9);
+    const r = prng.random();
+    var msg: [1000]u8 = undefined;
+    for (0..200) |it| {
+        var key: [32]u8 = undefined;
+        r.bytes(&key);
+        if (it % 3 == 0) @memset(&msg, 0xff) else r.bytes(&msg);
+        if (it % 5 == 0) @memset(key[0..16], 0xff);
+        const len = r.uintLessThan(usize, msg.len + 1);
+        var a: [16]u8 = undefined;
+        var b: [16]u8 = undefined;
+        crypto.onetimeauth.Poly1305.create(&a, msg[0..len], &key);
+        var p = Poly1305.init(&key);
+        var off: usize = 0;
+        while (off < len) {
+            const n = @min(len - off, r.uintLessThan(usize, 130));
+            p.update(msg[off..][0..n]);
+            off += n;
+        }
+        p.final(&b);
+        try std.testing.expectEqualSlices(u8, &a, &b);
+    }
+}

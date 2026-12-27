@@ -28,7 +28,7 @@ const crypto = std.crypto;
 /// enabled per asm block with `.arch_extension`).
 const is_arm = builtin.cpu.arch == .aarch64;
 const is_x86 = builtin.cpu.arch == .x86_64;
-const compiled = (is_arm or is_x86) and builtin.zig_backend == .stage2_llvm;
+pub const compiled = (is_arm or is_x86) and builtin.zig_backend == .stage2_llvm;
 /// When the compiler itself emits VEX/EVEX code, our asm must be VEX encoded
 /// too: mixing legacy-SSE `aesenc`/`pclmulqdq` with dirty upper vector state
 /// is catastrophically slow on some Intel cores (measured ~20 MB/s instead of
@@ -80,6 +80,10 @@ fn cpuid1Ecx() u32 {
     );
     return ecx;
 }
+
+/// Cached per-key contexts (only valid to use when `available()`).
+pub const Ctx128 = AesGcm(crypto.core.aes.Aes128).Ctx;
+pub const Ctx256 = AesGcm(crypto.core.aes.Aes256).Ctx;
 
 pub const Aes128Gcm = if (compiled) Dispatch(crypto.core.aes.Aes128, crypto.aead.aes_gcm.Aes128Gcm) else crypto.aead.aes_gcm.Aes128Gcm;
 pub const Aes256Gcm = if (compiled) Dispatch(crypto.core.aes.Aes256, crypto.aead.aes_gcm.Aes256Gcm) else crypto.aead.aes_gcm.Aes256Gcm;
@@ -383,14 +387,58 @@ fn AesGcm(comptime Aes: type) type {
             return tag;
         }
 
+        /// Per-key state (round keys + GHASH key powers), computed once per
+        /// stream instead of once per record.
+        pub const Ctx = struct {
+            ks: Keys,
+            g: Ghash,
+
+            pub fn init(key: [key_length]u8) Ctx {
+                var c: Ctx = undefined;
+                c.ks = expand(key);
+                const h: [16]u8 = @bitCast(encBlock(&c.ks, @splat(0)));
+                c.g = Ghash.init(&h);
+                return c;
+            }
+
+            pub fn encrypt(ctx: *const Ctx, c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8) void {
+                var g = ctx.g;
+                var base: @Vector(4, u32) = undefined;
+                const t = j0(&ctx.ks, npub, &base);
+                g.update(ad);
+                encryptWith(&ctx.ks, &g, base, t, c, tag, m, ad.len);
+            }
+
+            pub fn decrypt(ctx: *const Ctx, m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8) crypto.errors.AuthenticationError!void {
+                var g = ctx.g;
+                var base: @Vector(4, u32) = undefined;
+                const t = j0(&ctx.ks, npub, &base);
+                g.update(ad);
+                return decryptWith(&ctx.ks, &g, base, t, m, c, tag, ad.len);
+            }
+        };
+
+        fn j0(ks: *const Keys, npub: [nonce_length]u8, base: *@Vector(4, u32)) [16]u8 {
+            var j: [16]u8 = undefined;
+            j[0..nonce_length].* = npub;
+            mem.writeInt(u32, j[nonce_length..][0..4], 1, .big);
+            base.* = @bitCast(j);
+            return @bitCast(encBlock(ks, @bitCast(j)));
+        }
+
         pub fn encrypt(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8, key: [key_length]u8) void {
-            std.debug.assert(c.len == m.len);
-            std.debug.assert(m.len <= 16 * ((1 << 32) - 2));
             var ks: Keys = undefined;
             var g: Ghash = undefined;
             var base: @Vector(4, u32) = undefined;
             const t = setup(npub, key, &ks, &g, &base);
             g.update(ad);
+            encryptWith(&ks, &g, base, t, c, tag, m, ad.len);
+        }
+
+        inline fn encryptWith(ks_: *const Keys, g: *Ghash, base: @Vector(4, u32), t: [16]u8, c: []u8, tag: *[tag_length]u8, m: []const u8, ad_len: usize) void {
+            std.debug.assert(c.len == m.len);
+            std.debug.assert(m.len <= 16 * ((1 << 32) - 2));
+            const ks = ks_.*;
 
             var ctr: u32 = 2;
             var i: usize = 0;
@@ -410,16 +458,21 @@ fn AesGcm(comptime Aes: type) type {
                 ctrTail(&ks, base, ctr, c[i..m.len], m[i..]);
                 g.update(c[i..m.len]);
             }
-            tag.* = finish(&g, t, ad.len, m.len);
+            tag.* = finish(g, t, ad_len, m.len);
         }
 
         pub fn decrypt(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8, key: [key_length]u8) crypto.errors.AuthenticationError!void {
-            std.debug.assert(c.len == m.len);
             var ks: Keys = undefined;
             var g: Ghash = undefined;
             var base: @Vector(4, u32) = undefined;
             const t = setup(npub, key, &ks, &g, &base);
             g.update(ad);
+            return decryptWith(&ks, &g, base, t, m, c, tag, ad.len);
+        }
+
+        inline fn decryptWith(ks_: *const Keys, g: *Ghash, base: @Vector(4, u32), t: [16]u8, m: []u8, c: []const u8, tag: [tag_length]u8, ad_len: usize) crypto.errors.AuthenticationError!void {
+            std.debug.assert(c.len == m.len);
+            const ks = ks_.*;
             // Single pass: GHASH each 128-byte chunk of ciphertext, then
             // decrypt it (in-place and "dst = src - k" overlaps are safe: a
             // chunk is fully read before any of it is overwritten). On a tag
@@ -436,7 +489,7 @@ fn AesGcm(comptime Aes: type) type {
                 g.update(c[i..]);
                 ctrTail(&ks, base, ctr, m[i..c.len], c[i..]);
             }
-            var computed = finish(&g, t, ad.len, c.len);
+            var computed = finish(g, t, ad_len, c.len);
             if (!crypto.timing_safe.eql([tag_length]u8, computed, tag)) {
                 crypto.secureZero(u8, &computed);
                 crypto.secureZero(u8, m);
