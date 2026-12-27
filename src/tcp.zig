@@ -182,7 +182,7 @@ pub const Decoder = struct {
     fn compact(d: *Decoder) void {
         if (d.start == 0) return;
         const n = d.end - d.start;
-        std.mem.copyForwards(u8, d.buf[0..n], d.buf[d.start..d.end]);
+        @memmove(d.buf[0..n], d.buf[d.start..d.end]);
         d.start = 0;
         d.end = n;
     }
