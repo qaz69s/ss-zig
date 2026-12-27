@@ -11,6 +11,7 @@ const sys = @import("sys.zig");
 const cipher = @import("cipher.zig");
 const conn = @import("conn.zig");
 const socksaddr = @import("socksaddr.zig");
+const evloop = @import("evloop.zig");
 const net = std.Io.net;
 const Addr = socksaddr.Addr;
 const Aead = cipher.Aead;
@@ -39,6 +40,20 @@ fn chunkSlots(maxp: usize) usize {
 
 // ------------------------------------------------------------------ 加密泵
 
+const RawErr = error{ Again, Failed };
+
+fn rawRead(fd: sys.Fd, buf: []u8) RawErr!usize {
+    while (true) {
+        const rc = std.os.linux.read(fd, buf.ptr, buf.len);
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => return rc,
+            .INTR => continue,
+            .AGAIN => return error.Again,
+            else => return error.Failed,
+        }
+    }
+}
+
 pub const EncryptJob = struct {
     src: sys.Fd,
     dst: sys.Fd,
@@ -49,59 +64,93 @@ pub const EncryptJob = struct {
     /// 2022 服务端响应：第一个长度 chunk 换成响应头（type=1, ts, 请求 salt, len）。
     req_salt: ?[]const u8 = null,
 
-    pub fn run(job: *EncryptJob) void {
+    buf: []u8 = &.{},
+    nslots: usize = 0,
+    in_iov: [8]sys.iovec = undefined,
+    hdr_buf: [cipher.max_key_len + 1 + 8 + cipher.max_key_len + 2 + tag_len]u8 = undefined,
+    first: bool = true,
+
+    pub fn prepare(job: *EncryptJob) !void {
         const maxp = job.maxp;
         const slot = len_chunk + maxp + tag_len;
-        const nslots = chunkSlots(maxp);
-        const buf = rt.gpa.alloc(u8, slot * nslots) catch return;
-        defer rt.gpa.free(buf);
-        var hdr_buf: [cipher.max_key_len + 1 + 8 + cipher.max_key_len + 2 + tag_len]u8 = undefined;
-        var first = true;
+        job.nslots = chunkSlots(maxp);
+        job.buf = try rt.gpa.alloc(u8, slot * job.nslots);
+        for (0..job.nslots) |i| job.in_iov[i] = .{ .base = job.buf.ptr + i * slot + len_chunk, .len = maxp };
+    }
 
-        var in_iov: [8]sys.iovec = undefined;
-        for (0..nslots) |i| in_iov[i] = .{ .base = buf.ptr + i * slot + len_chunk, .len = maxp };
+    pub fn deinit(job: *EncryptJob) void {
+        rt.gpa.free(job.buf);
+        job.buf = &.{};
+    }
 
-        while (true) {
-            const n = sys.readv(job.src, in_iov[0..nslots]) catch break;
-            if (n == 0) break;
-            var out: [10]sys.iovec_const = undefined;
-            var k: usize = 0;
-            var remaining = n;
-            var i: usize = 0;
-            while (remaining > 0) : (i += 1) {
-                const plen = @min(remaining, maxp);
-                const base = buf[i * slot ..][0..slot];
-                if (first and i == 0 and job.req_salt != null) {
-                    const rs = job.req_salt.?;
-                    const sl = job.prefix.len;
-                    @memcpy(hdr_buf[0..sl], job.prefix);
-                    const h = hdr_buf[sl..];
-                    const hl = 1 + 8 + rs.len + 2;
-                    h[0] = type_server;
-                    std.mem.writeInt(u64, h[1..9], @intCast(rt.unixSeconds()), .big);
-                    @memcpy(h[9..][0..rs.len], rs);
-                    std.mem.writeInt(u16, h[9 + rs.len ..][0..2], @intCast(plen), .big);
-                    job.aead.seal(h[0..hl], h[hl..][0..tag_len]);
-                    out[k] = sys.iovc(hdr_buf[0 .. sl + hl + tag_len]);
-                    k += 1;
-                    job.aead.seal(base[len_chunk..][0..plen], base[len_chunk + plen ..][0..tag_len]);
-                    out[k] = sys.iovc(base[len_chunk .. len_chunk + plen + tag_len]);
-                    k += 1;
-                } else {
-                    if (first and i == 0 and job.prefix.len > 0) {
-                        out[k] = sys.iovc(job.prefix);
-                        k += 1;
-                    }
-                    std.mem.writeInt(u16, base[0..2], @intCast(plen), .big);
-                    job.aead.seal(base[0..2], base[2..len_chunk]);
-                    job.aead.seal(base[len_chunk..][0..plen], base[len_chunk + plen ..][0..tag_len]);
-                    out[k] = sys.iovc(base[0 .. len_chunk + plen + tag_len]);
+    /// 读一批明文并加密，输出片段写进 out（最多 nslots + 2 个）。
+    pub fn produce(job: *EncryptJob, out: []sys.iovec_const) evloop.ProduceResult {
+        const n = while (true) {
+            const rc = std.os.linux.readv(job.src, &job.in_iov, @intCast(job.nslots));
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => break rc,
+                .INTR => continue,
+                .AGAIN => return .again,
+                else => return .err,
+            }
+        };
+        if (n == 0) return .eof;
+        const maxp = job.maxp;
+        const slot = len_chunk + maxp + tag_len;
+        var k: usize = 0;
+        var remaining = n;
+        var i: usize = 0;
+        while (remaining > 0) : (i += 1) {
+            const plen = @min(remaining, maxp);
+            const base = job.buf[i * slot ..][0..slot];
+            if (job.first and i == 0 and job.req_salt != null) {
+                const rs = job.req_salt.?;
+                const sl = job.prefix.len;
+                @memcpy(job.hdr_buf[0..sl], job.prefix);
+                const h = job.hdr_buf[sl..];
+                const hl = 1 + 8 + rs.len + 2;
+                h[0] = type_server;
+                std.mem.writeInt(u64, h[1..9], @intCast(rt.unixSeconds()), .big);
+                @memcpy(h[9..][0..rs.len], rs);
+                std.mem.writeInt(u16, h[9 + rs.len ..][0..2], @intCast(plen), .big);
+                job.aead.seal(h[0..hl], h[hl..][0..tag_len]);
+                out[k] = sys.iovc(job.hdr_buf[0 .. sl + hl + tag_len]);
+                k += 1;
+                job.aead.seal(base[len_chunk..][0..plen], base[len_chunk + plen ..][0..tag_len]);
+                out[k] = sys.iovc(base[len_chunk .. len_chunk + plen + tag_len]);
+                k += 1;
+            } else {
+                if (job.first and i == 0 and job.prefix.len > 0) {
+                    out[k] = sys.iovc(job.prefix);
                     k += 1;
                 }
-                remaining -= plen;
+                std.mem.writeInt(u16, base[0..2], @intCast(plen), .big);
+                job.aead.seal(base[0..2], base[2..len_chunk]);
+                job.aead.seal(base[len_chunk..][0..plen], base[len_chunk + plen ..][0..tag_len]);
+                out[k] = sys.iovc(base[0 .. len_chunk + plen + tag_len]);
+                k += 1;
             }
-            first = false;
-            sys.writevAll(job.dst, out[0..k]) catch break;
+            remaining -= plen;
+        }
+        job.first = false;
+        return .{ .out = .{ .n = k, .bytes = n } };
+    }
+
+    fn produceOpaque(ctx: *anyopaque, out: []sys.iovec_const) evloop.ProduceResult {
+        const job: *EncryptJob = @ptrCast(@alignCast(ctx));
+        return job.produce(out);
+    }
+
+    /// 阻塞版（事件循环不可用时）。
+    pub fn run(job: *EncryptJob) void {
+        if (job.buf.len == 0) job.prepare() catch return;
+        defer job.deinit();
+        var out: [10]sys.iovec_const = undefined;
+        while (true) {
+            switch (job.produce(&out)) {
+                .out => |o| sys.writevAll(job.dst, out[0..o.n]) catch return,
+                else => return,
+            }
         }
     }
 };
@@ -123,6 +172,7 @@ pub const Decoder = struct {
 
     pub fn deinit(d: *Decoder) void {
         rt.gpa.free(d.buf);
+        d.buf = &.{};
     }
 
     fn avail(d: *const Decoder) usize {
@@ -137,7 +187,7 @@ pub const Decoder = struct {
         d.end = n;
     }
 
-    /// 保证缓冲里至少有 min 字节。
+    /// 保证缓冲里至少有 min 字节（阻塞读，握手阶段用）。
     pub fn fill(d: *Decoder, min: usize) !void {
         if (min > d.buf.len) return error.ChunkTooLarge;
         while (d.end - d.start < min) {
@@ -176,79 +226,102 @@ pub const DecryptJob = struct {
     /// 已知下一个 payload chunk 的长度（2022 响应头之后）。
     pending: ?usize = null,
     /// 客户端方向：开始前先读响应 salt / 头（见 client 握手）。
-    client_resp: ?*const ClientResp = null,
+    client_resp: ?ClientResp = null,
 
-    pub fn run(job: *DecryptJob) void {
-        if (job.client_resp) |cr| {
-            job.readResponseHeader(cr) catch |e| {
-                log.debug("read response header: {t}", .{e});
-                return;
-            };
-        }
-        job.pump() catch |e| log.debug("decrypt: {t}", .{e});
-    }
-
-    fn readResponseHeader(job: *DecryptJob, cr: *const ClientResp) !void {
+    /// 解析客户端方向的响应 salt / 头。缓冲不够返回 false。
+    fn tryResponseHeader(job: *DecryptJob, cr: *const ClientResp) !bool {
         const c = cr.cfg;
         const sl = c.method.saltLen();
         const d = job.dec;
-        try d.fill(sl);
+        const need = if (c.method.is2022()) sl + 1 + 8 + sl + 2 + tag_len else sl;
+        if (d.avail() < need) return false;
         job.aead = c.sessionAead(d.take(sl));
         if (c.method.is2022()) {
             const hl = 1 + 8 + sl + 2;
-            try d.fill(hl + tag_len);
             const h = d.take(hl + tag_len);
             try job.aead.open(h[0..hl], h[hl..][0..tag_len].*);
             if (h[0] != type_server) return error.BadHeaderType;
             if (!timeOk(std.mem.readInt(u64, h[1..9], .big))) return error.BadTimestamp;
-            if (!std.mem.eql(u8, h[9..][0..sl], cr.req_salt)) return error.SaltMismatch;
+            if (!std.mem.eql(u8, h[9..][0..sl], cr.req_salt[0..sl])) return error.SaltMismatch;
             job.pending = std.mem.readInt(u16, h[9 + sl ..][0..2], .big);
         }
+        return true;
     }
 
-    fn pump(job: *DecryptJob) !void {
+    /// 解密缓冲里所有完整 chunk（最多 out.len 个片段）；一个都没有就读更多。
+    pub fn produce(job: *DecryptJob, out: []sys.iovec_const) evloop.ProduceResult {
         const d = job.dec;
-        var pending = job.pending;
         while (true) {
-            var out: [64]sys.iovec_const = undefined;
+            var ready = true;
+            if (job.client_resp) |*cr| {
+                const got = job.tryResponseHeader(cr) catch |e| {
+                    log.debug("read response header: {t}", .{e});
+                    return .err;
+                };
+                if (got) job.client_resp = null else ready = false;
+            }
             var k: usize = 0;
-            while (k < out.len) {
-                if (pending == null) {
+            var bytes: usize = 0;
+            var progressed = false;
+            if (ready) while (k < out.len) {
+                if (job.pending == null) {
                     if (d.avail() < len_chunk) break;
                     const lc = d.buf[d.start..][0..len_chunk];
-                    try job.aead.open(lc[0..2], lc[2..len_chunk].*);
+                    job.aead.open(lc[0..2], lc[2..len_chunk].*) catch return .err;
                     const l = std.mem.readInt(u16, lc[0..2], .big);
-                    if (l > job.maxp) return error.BadChunkLength;
-                    pending = l;
+                    if (l > job.maxp) return .err;
+                    job.pending = l;
                     d.start += len_chunk;
                 }
-                const p = pending.?;
+                const p = job.pending.?;
                 if (d.avail() < p + tag_len) break;
                 const c = d.buf[d.start..][0 .. p + tag_len];
-                try job.aead.open(c[0..p], c[p..][0..tag_len].*);
+                job.aead.open(c[0..p], c[p..][0..tag_len].*) catch return .err;
                 if (p > 0) {
                     out[k] = sys.iovc(c[0..p]);
                     k += 1;
+                    bytes += p;
                 }
                 d.start += p + tag_len;
-                pending = null;
-            }
-            if (k > 0) try sys.writevAll(job.dst, out[0..k]);
-            if (k == out.len) continue;
+                job.pending = null;
+                progressed = true;
+            };
+            if (k > 0) return .{ .out = .{ .n = k, .bytes = bytes } };
+            if (progressed) continue; // 只有空 chunk：再看看
+            // 缓冲里没有完整 chunk：整理缓冲后读更多。
             if (d.start == d.end) {
                 d.start = 0;
                 d.end = 0;
             } else if (d.buf.len - d.end < d.max_chunk) d.compact();
-            const n = try sys.read(d.fd, d.buf[d.end..]);
-            if (n == 0) return;
+            const n = rawRead(d.fd, d.buf[d.end..]) catch |e| return switch (e) {
+                error.Again => .again,
+                error.Failed => .err,
+            };
+            if (n == 0) return .eof;
             d.end += n;
+        }
+    }
+
+    fn produceOpaque(ctx: *anyopaque, out: []sys.iovec_const) evloop.ProduceResult {
+        const job: *DecryptJob = @ptrCast(@alignCast(ctx));
+        return job.produce(out);
+    }
+
+    /// 阻塞版（事件循环不可用时）。
+    pub fn run(job: *DecryptJob) void {
+        var out: [64]sys.iovec_const = undefined;
+        while (true) {
+            switch (job.produce(&out)) {
+                .out => |o| sys.writevAll(job.dst, out[0..o.n]) catch return,
+                else => return,
+            }
         }
     }
 };
 
 pub const ClientResp = struct {
     cfg: *const Config,
-    req_salt: []const u8,
+    req_salt: [cipher.max_key_len]u8,
 };
 
 // ------------------------------------------------------------------ 双向转发
@@ -265,8 +338,77 @@ fn runDec(job: *DecryptJob, a: sys.Fd, b: sys.Fd) void {
     sys.shutdown(b, .both);
 }
 
-/// 加密方向在新线程，解密方向在当前线程；任一方向结束即关闭两端。
+/// 交给事件循环的连接：两个方向的状态都搬到堆上（握手线程随即返回）。
+const EvConn = struct {
+    conn: evloop.Conn,
+    p_enc: evloop.Pump,
+    p_dec: evloop.Pump,
+    enc: EncryptJob,
+    dec: DecryptJob,
+    decoder: Decoder,
+    prefix: [cipher.max_key_len]u8,
+    req_salt: [cipher.max_key_len]u8,
+
+    fn free(c: *evloop.Conn) void {
+        const self: *EvConn = @alignCast(@fieldParentPtr("conn", c));
+        self.enc.deinit();
+        self.decoder.deinit();
+        rt.gpa.destroy(self);
+    }
+};
+
+/// 尝试交给事件循环。成功后 enc/dec 的缓冲所有权转移（调用方的 Decoder 被清空）。
+fn relayEv(enc: *EncryptJob, dec: *DecryptJob) bool {
+    if (!evloop.available()) return false;
+    const plain = evloop.dup(enc.src) orelse return false;
+    const ciph = evloop.dup(enc.dst) orelse {
+        _ = std.os.linux.close(plain);
+        return false;
+    };
+    const self = rt.gpa.create(EvConn) catch {
+        _ = std.os.linux.close(plain);
+        _ = std.os.linux.close(ciph);
+        return false;
+    };
+    self.enc = enc.*;
+    self.enc.src = plain;
+    self.enc.dst = ciph;
+    @memcpy(self.prefix[0..enc.prefix.len], enc.prefix);
+    self.enc.prefix = self.prefix[0..enc.prefix.len];
+    if (enc.req_salt) |rs| {
+        @memcpy(self.req_salt[0..rs.len], rs);
+        self.enc.req_salt = self.req_salt[0..rs.len];
+    }
+    self.enc.buf = &.{};
+    self.enc.prepare() catch {
+        rt.gpa.destroy(self);
+        _ = std.os.linux.close(plain);
+        _ = std.os.linux.close(ciph);
+        return false;
+    };
+    self.decoder = dec.dec.*;
+    self.decoder.fd = ciph;
+    self.dec = dec.*;
+    self.dec.dec = &self.decoder;
+    self.dec.dst = plain;
+    self.p_enc = .{ .src = plain, .dst = ciph, .ctx = &self.enc, .produceFn = EncryptJob.produceOpaque };
+    self.p_dec = .{ .src = ciph, .dst = plain, .ctx = &self.dec, .produceFn = DecryptJob.produceOpaque };
+    self.conn = .{ .fds = .{ plain, ciph }, .pumps = .{ &self.p_enc, &self.p_dec }, .freeFn = EvConn.free };
+    if (!evloop.register(&self.conn)) {
+        self.enc.deinit();
+        rt.gpa.destroy(self);
+        _ = std.os.linux.close(plain);
+        _ = std.os.linux.close(ciph);
+        return false;
+    }
+    // 解码缓冲已归事件循环所有。
+    dec.dec.buf = &.{};
+    return true;
+}
+
+/// 优先交给事件循环；不可用时退回每方向一个线程的阻塞版。
 fn relay(enc: *EncryptJob, dec: *DecryptJob) void {
+    if (relayEv(enc, dec)) return;
     const a = enc.src;
     const b = enc.dst;
     const t = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, runEnc, .{ enc, a, b }) catch {
@@ -503,9 +645,10 @@ pub fn clientConnect(up: *const Upstream, local_fd: sys.Fd, target: *const Addr,
 
     var dec = Decoder.init(rfd, maxp) catch return;
     defer dec.deinit();
-    const cr: ClientResp = .{ .cfg = c, .req_salt = salt[0..sl] };
+    var cr: ClientResp = .{ .cfg = c, .req_salt = undefined };
+    @memcpy(cr.req_salt[0..sl], salt[0..sl]);
     var enc: EncryptJob = .{ .src = local_fd, .dst = rfd, .aead = aead, .maxp = maxp };
-    var dj: DecryptJob = .{ .dec = &dec, .aead = undefined, .maxp = maxp, .dst = local_fd, .client_resp = &cr };
+    var dj: DecryptJob = .{ .dec = &dec, .aead = undefined, .maxp = maxp, .dst = local_fd, .client_resp = cr };
     relay(&enc, &dj);
 }
 

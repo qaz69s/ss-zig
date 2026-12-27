@@ -200,6 +200,18 @@ pub fn chacha20Xor(dst: []u8, src: []const u8, counter: u32, key: *const [8]u32,
     xorTail(dst[i..], src[i..], ctr, key, nonce);
 }
 
+/// Benchmark helper: ChaCha20 with an explicit lane count (multiple of 4 bytes * 64).
+pub fn chacha20XorLanes(comptime N: comptime_int, dst: []u8, src: []const u8, counter: u32, key: *const [8]u32, nonce: *const [3]u32) void {
+    const C = Core(N);
+    var ctr = counter;
+    var i: usize = 0;
+    while (i + 64 * N <= src.len) : (i += 64 * N) {
+        C.xorBlocks(key, nonce, ctr, dst.ptr + i, src.ptr + i, null, undefined);
+        ctr +%= N;
+    }
+    xorTail(dst[i..], src[i..], ctr, key, nonce);
+}
+
 /// < wide_bytes remaining.
 fn xorTail(dst: []u8, src: []const u8, counter: u32, key: *const [8]u32, nonce: *const [3]u32) void {
     var ctr = counter;

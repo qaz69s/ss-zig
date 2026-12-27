@@ -60,6 +60,26 @@ pub fn main(init: std.process.Init) !void {
         for (0..iters) |_| ss.fast_chacha.ChaCha20Poly1305.encrypt(d, &tag, d, &.{}, nonce, key);
         report("fast ChaCha20Poly1305", size, iters * size, nowNs() - t0);
 
+        {
+            const kw: [8]u32 = @splat(1);
+            const nw: [3]u32 = @splat(2);
+            inline for (.{ 4, 8, 16 }) |N| {
+                t0 = nowNs();
+                for (0..iters) |_| ss.fast_chacha.chacha20XorLanes(N, d, d, 1, &kw, &nw);
+                report(std.fmt.comptimePrint("fast ChaCha20 only N={d}", .{N}), size, iters * size, nowNs() - t0);
+            }
+            t0 = nowNs();
+            for (0..iters) |_| {
+                var p = ss.fast_chacha.Poly1305.init(&key);
+                p.update(d);
+                p.final(&tag);
+            }
+            report("fast Poly1305 only", size, iters * size, nowNs() - t0);
+            t0 = nowNs();
+            for (0..iters) |_| std.crypto.onetimeauth.Poly1305.create(&tag, d, &key);
+            report("std Poly1305 only", size, iters * size, nowNs() - t0);
+        }
+
         const aes = std.crypto.core.aes.Aes128.initEnc(key[0..16].*);
         var j: [16]u8 = @splat(0);
         t0 = nowNs();

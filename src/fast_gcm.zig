@@ -94,6 +94,7 @@ fn Dispatch(comptime Aes: type, comptime Std: type) type {
         pub const tag_length = 16;
         pub const nonce_length = 12;
         pub const key_length = Aes.key_bits / 8;
+        pub const FastCtx = Fast.Ctx;
 
         pub fn encrypt(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8, key: [key_length]u8) void {
             if (available()) Fast.encrypt(c, tag, m, ad, npub, key) else Std.encrypt(c, tag, m, ad, npub, key);
@@ -101,6 +102,44 @@ fn Dispatch(comptime Aes: type, comptime Std: type) type {
 
         pub fn decrypt(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8, key: [key_length]u8) crypto.errors.AuthenticationError!void {
             return if (available()) Fast.decrypt(m, c, tag, ad, npub, key) else Std.decrypt(m, c, tag, ad, npub, key);
+        }
+    };
+}
+
+/// Per-direction cache of the expanded key for an AEAD type: re-expanded only
+/// when the key changes (new connection / TLS KeyUpdate). For types other than
+/// the fast AES-GCM ones it just forwards to the one-shot functions.
+pub fn KeyCache(comptime T: type) type {
+    if (!@hasDecl(T, "FastCtx")) return struct {
+        pub inline fn encrypt(_: *@This(), key: [T.key_length]u8, c: []u8, tag: *[T.tag_length]u8, m: []const u8, ad: []const u8, npub: [T.nonce_length]u8) void {
+            T.encrypt(c, tag, m, ad, npub, key);
+        }
+        pub inline fn decrypt(_: *@This(), key: [T.key_length]u8, m: []u8, c: []const u8, tag: [T.tag_length]u8, ad: []const u8, npub: [T.nonce_length]u8) crypto.errors.AuthenticationError!void {
+            return T.decrypt(m, c, tag, ad, npub, key);
+        }
+    };
+    return struct {
+        key: [T.key_length]u8 = undefined,
+        ctx: T.FastCtx = undefined,
+        valid: bool = false,
+
+        fn get(self: *@This(), key: *const [T.key_length]u8) *const T.FastCtx {
+            if (!self.valid or !mem.eql(u8, &self.key, key)) {
+                self.key = key.*;
+                self.ctx = T.FastCtx.init(key.*);
+                self.valid = true;
+            }
+            return &self.ctx;
+        }
+
+        pub fn encrypt(self: *@This(), key: [T.key_length]u8, c: []u8, tag: *[T.tag_length]u8, m: []const u8, ad: []const u8, npub: [T.nonce_length]u8) void {
+            if (!available()) return T.encrypt(c, tag, m, ad, npub, key);
+            self.get(&key).encrypt(c, tag, m, ad, npub);
+        }
+
+        pub fn decrypt(self: *@This(), key: [T.key_length]u8, m: []u8, c: []const u8, tag: [T.tag_length]u8, ad: []const u8, npub: [T.nonce_length]u8) crypto.errors.AuthenticationError!void {
+            if (!available()) return T.decrypt(m, c, tag, ad, npub, key);
+            return self.get(&key).decrypt(m, c, tag, ad, npub);
         }
     };
 }
