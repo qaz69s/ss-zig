@@ -530,6 +530,7 @@ pub fn serveConnection(c: *const Config, stream: net.Stream) void {
         stream.close(rt.io);
     }
     conn.setNoDelay(fd);
+    sys.setKeepAlive(fd);
     const maxp = c.method.maxPayload();
     var dec = Decoder.init(fd, maxp) catch return;
     defer dec.deinit();
@@ -552,6 +553,7 @@ pub fn serveConnection(c: *const Config, stream: net.Stream) void {
     defer rs.close(rt.io);
     const rfd = rs.socket.handle;
     conn.setNoDelay(rfd);
+    sys.setKeepAlive(rfd);
     log.debug("tcp {f}", .{&req.target});
     if (req.payload.len > 0) sys.writeAll(rfd, req.payload) catch return;
 
@@ -595,6 +597,8 @@ pub fn clientConnect(up: *const Upstream, local_fd: sys.Fd, target: *const Addr,
     defer rs.close(rt.io);
     const rfd = rs.socket.handle;
     conn.setNoDelay(rfd);
+    sys.setKeepAlive(rfd);
+    sys.setKeepAlive(local_fd);
 
     // 第一包：salt + 头 + 初始数据，一次 write 发出。
     const first_cap = sl + len_chunk + 11 + 300 + 2 + 900 + maxp + 2 * tag_len;

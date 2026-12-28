@@ -121,9 +121,17 @@ pub fn setRecvTimeout(fd: Fd, ms: u32) void {
     setsockopt(fd, linux.SOL.SOCKET, linux.SO.RCVTIMEO, std.mem.asBytes(&tv));
 }
 
+/// TCP keepalive：空闲 60 秒开始探测，每 15 秒一次，4 次无响应判死（约 2 分钟）。
+/// 对端消失却没发 FIN/RST（路由重拨、NAT 超时）时，半开连接和它的缓冲能被回收。
 pub fn setKeepAlive(fd: Fd) void {
     const one: c_int = 1;
+    const idle: c_int = 60;
+    const intvl: c_int = 15;
+    const cnt: c_int = 4;
     setsockopt(fd, linux.SOL.SOCKET, linux.SO.KEEPALIVE, std.mem.asBytes(&one));
+    setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPIDLE, std.mem.asBytes(&idle));
+    setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPINTVL, std.mem.asBytes(&intvl));
+    setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPCNT, std.mem.asBytes(&cnt));
 }
 
 pub fn setBuf(fd: Fd, bytes: c_int) void {

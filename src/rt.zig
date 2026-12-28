@@ -10,6 +10,15 @@ pub const thread_stack_size: usize = 2 * 1024 * 1024;
 pub fn init(io_: std.Io, gpa_: std.mem.Allocator) void {
     io = io_;
     gpa = gpa_;
+    disableThp();
+}
+
+/// 本进程不用透明大页。THP=always 时，2 MiB 对齐的线程栈一被碰到就整页
+/// 2 MiB 常驻，用 100 KiB 栈的线程也要吃 2 MiB 内存。
+fn disableThp() void {
+    if (@import("builtin").os.tag != .linux) return;
+    const L = std.os.linux;
+    _ = L.prctl(@intFromEnum(L.PR.SET_THP_DISABLE), 1, 0, 0, 0);
 }
 
 /// Monotonic milliseconds.
